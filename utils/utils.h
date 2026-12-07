@@ -5,7 +5,8 @@
 #include <ctime>
 #include <iostream>
 #include <string>
-
+#include <time.h>
+#include <sys/time.h>  // gettimeofday / struct timeval（Linux 下不在 <time.h> 里）
 #include <sys/epoll.h> // epoll相关函数和数据结构
 #include <fcntl.h>     // 文件控制相关函数
 #include <time.h>      // 获取时间相关函数
