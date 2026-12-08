@@ -114,7 +114,7 @@ public:
     long long contentLengh = 0; // 消息体长度（来自Content-Length头部）
     long long msgBodyRecvLen;   // 已接收的消息体长度
     // 文件上传相关
-    string recvFileNmae;             // 接收到文件名称
+    string recvFileName;             // 接收到文件名称
     FILEMSGBODYSTATUS fileMsgStatus; // 文件消息体处理状态
 };
 class Response : public Message
