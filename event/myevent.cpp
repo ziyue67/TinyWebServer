@@ -353,6 +353,277 @@ void HandleRecv::process()
 // 1.构建HTTP响应 2.发送响应数据 3.处理发送失败情况
 void HandleSend::process()
 {
+    cout << outHead("info") << "开始处理客户端 " << m_clientFd << " 的一个 HandleSend 事件" << endl;
+    // 检查是否有等待处理的响应
+    if (responseStatus.find(m_clientFd) == responseStatus.end())
+    {
+        cout << outHead("info") << "客户端 " << m_clientFd << " 没有要处理的响应消息" << endl;
+        return;
+    }
+    // 状态1：初始化响应
+    if (responseStatus[m_clientFd].status == HANDLE_INIT)
+    {
+        // 解析请求类型和文件名
+        string opera, filename;
+        if (responseStatus[m_clientFd].bodyFileName == "/")
+        {
+            // 根目录请求
+            opera = "/";
+        }
+        else
+        {
+            // 如果不是访问根目录，根据/对URL中路径 进行分隔，找到要执行的操作和操作文件
+            int i = 1;
+            while (i < responseStatus[m_clientFd].bodyFileName.size() && responseStatus[m_clientFd].bodyFileName[i] != '/')
+            {
+                ++i;
+            }
+            // 检查是否包含操作和对应的文件名，如果不满足 操作+文件名的格式，设置为重定向操作，将页面重定向到文件列表页面
+            if (i < responseStatus[m_clientFd].bodyFileName.size() - 1)
+            {
+                opera = responseStatus[m_clientFd].bodyFileName.substr(1, i - 1);
+                filename = responseStatus[m_clientFd].bodyFileName.substr(1, i - 1);
+            }
+            else
+            {
+                opera = "redirect";
+            }
+        }
+        // 根据请求类型构造响应
+        // 文件列表请求
+        if (opera == "/")
+        {
+            // 如果是根目录，返回文件夹中所有文件名字
+            // 添加状态行（构建状态行）
+            responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
+            // 生成文件列表HTML
+            getFileLIstPage(responseStatus[m_clientFd].msgBody);
+            // 构建消息头
+            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].msgBody.size();
+            // 根据消息体的数据长度添加头部信息
+            responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(to_string(responseStatus[m_clientFd].msgBodyLen), "html");
+            // 加入一个空行
+            responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
+            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+            // 设置标识、转换到发送数据的状态
+            responseStatus[m_clientFd].bodyType = HTML_TYPE;
+            responseStatus[m_clientFd].status = HANDLE_HEAD;
+            responseStatus[m_clientFd].curStatusHasSenLen = 0;
+            cout << outHead("info") << "客户端 " << m_clientFd << " 的响应消息用来返回文件列表页面，状态行和消息体已构建完成" << endl;
+        }
+        else if (opera == "download")
+        {
+            // 文件下载请求
+            // 构建状态行
+            responseStatus[m_clientFd].fileMsgFd = open(("filedir/" + filename).c_str(), O_RDONLY);
+            if (responseStatus[m_clientFd].fileMsgFd == -1)
+            {
+                // 文件打开失败，返回重定向
+                cout << outHead("error") << "客户端 " << m_clientFd << " 的请求消息要下载文件 " << filename << " ，但是文件打开失败，退出当前函数，重新进入用于返回重定向报文，重定向到文件列表" << endl;
+                responseStatus[m_clientFd] = Response(); // 重置Response
+                responseStatus[m_clientFd].bodyFileName = "/redirect";
+                modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置写事件
+            }
+            else
+            {
+                // 获取文件信息
+                struct stat fileStat;
+                fstat(responseStatus[m_epollFd].fileMsgFd, &fileStat);
+                // 获取文件长度，作为消息体长度
+                responseStatus[m_clientFd].msgBodyLen = fileStat.st_size;
+                // 根据消息体构建消息首部
+                responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(std::to_string(responseStatus[m_clientFd].msgBodyLen), "file", to_string(responseStatus[m_clientFd].msgBodyLen - 1));
+                // 加入一个空行
+                responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
+                responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+                // 设置标识，转换到发送数据的状态
+                responseStatus[m_clientFd].bodyType = FILE_TYPE;   // 设置消息体的类型
+                responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
+                responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置当前已发送的数据长度为0
+                cout << outHead("info") << "客户端 " << m_clientFd << " 的请求消息要下载文件 " << filename << " ，文件打开成功，根据文件构建响应消息状态行和头部信息成功" << endl;
+            }
+        }
+        else if (opera == "delete")
+        {
+            // 在本地删除文件
+            int ret = remove(("filedir/" + filename).c_str());
+            if (ret != 0)
+            {
+                cout << outHead("error") << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 但是文件删除失败" << endl;
+            }
+            else
+            {
+                cout << outHead("info") << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 且文件删除成功" << endl;
+            }
+            // 不管文件删除是否成功，都要重定向到文件列表页面
+            responseStatus[m_clientFd] = Response();               // 重置Response
+            responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置为重定向报文
+            cout << outHead("info") << "客户端 " << m_clientFd << " 的请求消息处理完成，发送重定向报文" << endl;
+            // 重置EPOLLONESHOT，之后直接退出函数，使得可以再次进入函数重新构建文件列表的响应消息
+            modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+            return;
+        }
+        else
+        {
+            // 其他请求(重定向)
+            // 添加状态行
+            responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "302", "Moved Temporarily");
+            // 构建重定向的消息首部
+            responseStatus[m_clientFd].beforeBodyMsg += getMessHeader("0", "html", "/", "");
+            // 加入一个空行
+            responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
+            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+            // 设置标识，转换到发送数据的状态
+            responseStatus[m_clientFd].bodyType = FILE_TYPE;   // 设置消息体的类型
+            responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
+            responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置当前已发送的数据长度为0
+            cout << outHead("info") << "客户端 " << m_clientFd << " 的响应报文是重定向报文，状态行和消息首部已构建完成" << endl;
+        }
+    }
+    while (1)
+    {
+        long long sentLen = 0;
+        if (responseStatus[m_clientFd].status = HANDLE_HEAD)
+        {
+            // 开始发送消息体之前的所有数据
+            sentLen = responseStatus[m_clientFd].curStatusHasSenLen;
+            sentLen = send(m_clientFd, responseStatus[m_clientFd].beforeBodyMsg.c_str() + sentLen, responseStatus[m_clientFd].beforeBodyMsgLen - sentLen, 0);
+            // 处理发送结果
+            if (sentLen == -1)
+            {
+                if (errno != EAGAIN)
+                {
+                    // 非EAGAIN错误表示发送失败
+                    // 如果不是缓冲区满，设置发送失败状态，并退出循环
+                    requestStatus[m_clientFd].status = HANDLE_ERROR;
+                    cout << outHead("error") << "发送响应体和消息首部时返回 -1 (errno = " << errno << ")" << endl;
+                    break;
+                }
+                // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发
+                break; // EAGAIN错误等待下次继续发送
+            }
+            // 更新已发送数据长度
+            responseStatus[m_clientFd].curStatusHasSenLen += sentLen;
+            // 如果数据已经发送完成，将状态设置为发送消息体
+            if (responseStatus[m_clientFd].curStatusHasSenLen >= responseStatus[m_clientFd].beforeBodyMsgLen)
+            {
+                responseStatus[m_clientFd].status = HANDLE_BODY;   // 设置为正在处理消息体的状态
+                responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置已经发送的数据长度为 0
+                cout << outHead("info") << "客户端 " << m_clientFd << " 响应消息的状态行和消息首部发送完成，正在发送消息体..." << endl;
+
+                // 如果发送的是文件，输出提示信息
+                if (responseStatus[m_clientFd].bodyType == FILE_TYPE)
+                {
+                    cout << outHead("info") << "客户端 " << m_clientFd << " 请求的是文件，开始发送文件 " << responseStatus[m_clientFd].bodyFileName << " ..." << endl;
+                }
+            }
+        }
+        // 检查是否发送完成
+        if (responseStatus[m_clientFd].status == HANDLE_BODY)
+        {
+            // 根据是否发送完成
+            if (responseStatus[m_clientFd].bodyType == HTML_TYPE)
+            {
+                // 消息体为 HTML 页面时的发送方法
+                sentLen = responseStatus[m_clientFd].curStatusHasSenLen;
+                sentLen = send(m_clientFd, responseStatus[m_clientFd].msgBody.c_str() + sentLen, responseStatus[m_clientFd].msgBodyLen - sentLen, 0);
+                if (sentLen == -1)
+                {
+                    if (errno != EAGAIN)
+                    {
+                        // 如果不是缓冲区满，设置发送失败状态，并退出循环
+                        requestStatus[m_clientFd].status = HANDLE_ERROR;
+                        cout << outHead("error") << "发送 HTML 消息体时返回 -1 (errno = " << errno << ")" << endl;
+                        break;
+                    }
+                    // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发送
+                    break;
+                }
+                responseStatus[m_clientFd].curStatusHasSenLen += sentLen;
+
+                // 如果数据已经发送完成，将状态设置为发送消息体
+                if (responseStatus[m_clientFd].curStatusHasSenLen >= responseStatus[m_clientFd].msgBodyLen)
+                {
+                    responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为正在处理消息体的状态
+                    responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
+                    std::cout << outHead("info") << "客户端 " << m_clientFd << " 请求的是 HTML 文件，文件发送成功" << std::endl;
+                    break;
+                }
+            }
+            else if (responseStatus[m_clientFd].bodyType == FILE_TYPE)
+            {
+                // 获取已经发送的字节数，用来控制下面函数从那个地方开始发送
+                sentLen = sendfile(m_clientFd, responseStatus[m_clientFd].fileMsgFd, (off_t *)&sentLen, responseStatus[m_clientFd].msgBodyLen - sentLen);
+                if (sentLen == -1)
+                {
+                    if (errno != EAGAIN)
+                    {
+                        // 如果不是缓冲区满，设置发送失败状态
+                        requestStatus[m_clientFd].status = HANDLE_ERROR;
+                        cout << outHead("error") << "发送文件时返回 -1 (errno = " << errno << ")" << endl;
+                        break;
+                    }
+                    // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发送
+                    break;
+                }
+                // 累加已经发送的数据长度
+                responseStatus[m_clientFd].curStatusHasSenLen += sentLen;
+                // 文件发送完成之后，重置 Response 为访问根目录的响应，向客户端传递文件列表
+                if (responseStatus[m_clientFd].curStatusHasSenLen >= responseStatus[m_clientFd].msgBodyLen)
+                {
+                    responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为事件处理完成
+                    responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
+
+                    std::cout << outHead("info") << "客户端 " << m_clientFd << " 请求的文件发送完成" << std::endl;
+                    break;
+                }
+            }
+            else if (responseStatus[m_clientFd].bodyType == EMPTY_TYPE)
+            {
+                // 空响应体
+                // 消息体为空时直接进入下个状态，目前用于重定向报文的消息体发送
+                responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为事件处理完成
+                responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
+                std::cout << outHead("info") << "客户端 " << m_clientFd << " 的重定向报文发送成功" << std::endl;
+                break;
+            }
+        }
+        // 错误处理
+        if (responseStatus[m_clientFd].status == HANDLE_ERROR)
+        {
+            // 如果是出错状态，退出 while 处理
+            break;
+        }
+    }
+    // 发送完毕之后的清理工作
+    if (responseStatus[m_clientFd].status == HADNLE_COMPLATE)
+    {
+        // 成功完成，删除响应状态
+        responseStatus.erase(m_clientFd);
+        modifyWaitFd(m_epollFd, m_clientFd, true, true, false); // 不再监听写事件
+        cout << outHead("info") << "客户端 " << m_clientFd << " 的响应报文发送成功" << endl;
+    }
+    else if (responseStatus[m_clientFd].status == HANDLE_ERROR)
+    {
+        // 错误处理: 关闭连接并清理资源
+        responseStatus.erase(m_clientFd);
+        modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
+        // 关闭文件描述符
+        shutdown(m_epollFd, SHUT_WR);
+        close(m_clientFd);
+        cout << outHead("error") << "客户端 " << m_clientFd << " 的响应报文发送失败，关闭相关的文件描述符" << endl;
+    }
+    else
+    {
+        // 如果不是完成了数据传输或出错，应该重置 EPOLLSHOT 事件，保证写事件可以继续产生，继续传输数据
+        modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+        // 退出函数，当执行失败时或数据传输完成时才需要关闭文件
+        return;
+    }
+    if (responseStatus[m_clientFd].bodyType == FILE_TYPE)
+    {
+        close(responseStatus[m_clientFd].fileMsgFd);
+    }
 }
 /**
  *@brief 构建HTTP状态行
@@ -360,6 +631,16 @@ void HandleSend::process()
  */
 string HandleSend::getStatusLine(const std::string &httpVersion, const std::string &statusCode, const std::string &statusDes)
 {
+    string statusLine;
+    // 记录状态行相关的参数
+    responseStatus[m_clientFd].responseHttpVersion = httpVersion;
+    responseStatus[m_clientFd].responseStatusCode = statusCode;
+    responseStatus[m_clientFd].responseStatusDes = statusDes;
+    // 构建状态行
+    statusLine = httpVersion + " ";
+    statusLine += statusCode + " ";
+    statusLine += statusDes + "\r\n";
+    return statusLine;
 }
 
 /**
@@ -368,6 +649,35 @@ string HandleSend::getStatusLine(const std::string &httpVersion, const std::stri
  */
 void HandleSend::getFileLIstPage(string &fileListHtml)
 {
+    // 获取文件列表
+    vector<string> fileVec;
+    getFileVec("filedir", fileVec);
+    // 读取HTML模板文件（构建页面）
+    ifstream fileListStream("html/filelist.html", ios::in);
+    string tempLine;
+    // 复制模板文件开始部分（首先读取文件列表的 <!--filelist_label--> 注释前的语句）
+    while (1)
+    {
+        getline(fileListStream, tempLine);
+        if (tempLine == "<!--filelist_label-->")
+        {
+            break;
+        }
+        fileListHtml += tempLine + "\n";
+    }
+    // 插入文件列表内容
+    for (const auto &filename : fileVec)
+    {
+        fileListHtml += "            <tr><td class=\"col1\">" + filename +
+                        "</td> <td class=\"col2\"><a href=\"download/" + filename +
+                        "\">下载</a></td> <td class=\"col3\"><a href=\"delete/" + filename +
+                        "\" onclick=\"return confirmDelete();\">删除</a></td></tr>" + "\n";
+    }
+    // 将文件列表注释后的语句加入后面
+    while (getline(fileListStream, tempLine))
+    {
+        fileListHtml += tempLine + "\n";
+    }
 }
 /**
  *@brief 获取目录中的文件列表
@@ -376,6 +686,25 @@ void HandleSend::getFileLIstPage(string &fileListHtml)
  */
 void HandleSend::getFileVec(const string dirName, vector<string> &resVec)
 {
+    // 打开目录
+    DIR *dir;
+    dir = opendir(dirName.c_str());
+    struct dirent *stdinfo;
+    // 遍历目录项
+    while (1)
+    {
+        // 获取文件夹中的一个文件
+        stdinfo = readdir(dir);
+        if (stdinfo == nullptr)
+        {
+            break;
+        }
+        resVec.push_back(stdinfo->d_name);
+        if (resVec.back() == "." || resVec.back() == "..")
+        {
+            resVec.pop_back();
+        }
+    }
 }
 /**
  * @brief 构建HTTP消息头
@@ -387,5 +716,34 @@ void HandleSend::getFileVec(const string dirName, vector<string> &resVec)
  */
 string HandleSend::getMessHeader(const string contentLenght, const string contentType, const string redirectLocation, const string contentRange)
 {
-    return string();
+    string headerOpt;
+    // 添加消息体长度字段
+    if (contentLenght != "")
+    {
+        headerOpt += "Content-Length: " + contentLenght + "\r\n";
+    }
+    if (contentType != "")
+    {
+
+        if (contentType != "html")
+        {
+            headerOpt += "Content-Type: text/html;charset=UTF-8\r\n"; // 发送网页时指定的类型
+        }
+        else if (contentLenght != "file")
+        {
+            headerOpt += "Content-Type: application/octet-stream\r\n"; // 发送文件时指定的类型
+        }
+    }
+    // 添加重定向位置字段
+    if (redirectLocation != "")
+    {
+        headerOpt += "Location: " + redirectLocation + "\r\n";
+    }
+    // 添加文件范围的字段
+    if (contentRange != "")
+    {
+        headerOpt += "Content-Range: 0-" + contentRange + "\r\n";
+    }
+    headerOpt += "Connection: keep-alive\r\n";
+    return headerOpt;
 }
