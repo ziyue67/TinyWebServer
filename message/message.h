@@ -133,7 +133,7 @@ public:
     string bodyFileName;
     // 消息体（状态行+头部）
     string beforeBodyMsg;
-    int beforeBodyMsg;
+    int beforeBodyMsgLen;
     // HTML响应相关
     string msgBody;           // HTML内容字符串
     unsigned long msgBodyLen; // HTML内容长度
