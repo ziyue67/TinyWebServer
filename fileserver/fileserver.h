@@ -6,6 +6,9 @@
 #include <stdexcept>                  // 标准异常类
 #include <errno.h>                    // 错误号定义
 #include "../threadpool/theradpool.h" // 自定义线程池
+#include <netinet/in.h>
+#include <unistd.h>
+#include <sys/socket.h>
 
 #define MAX_RESEVENT_SIZE 1024 // epoll_wait单次返回的最大事件数
 
