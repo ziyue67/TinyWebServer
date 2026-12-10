@@ -383,7 +383,7 @@ void HandleSend::process()
             if (i < responseStatus[m_clientFd].bodyFileName.size() - 1)
             {
                 opera = responseStatus[m_clientFd].bodyFileName.substr(1, i - 1);
-                filename = responseStatus[m_clientFd].bodyFileName.substr(1, i - 1);
+                filename = responseStatus[m_clientFd].bodyFileName.substr(i + 1);
             }
             else
             {
@@ -418,6 +418,7 @@ void HandleSend::process()
         {
             // 文件下载请求
             // 构建状态行
+            responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
             responseStatus[m_clientFd].fileMsgFd = open(("filedir/" + filename).c_str(), O_RDONLY);
             if (responseStatus[m_clientFd].fileMsgFd == -1)
             {
@@ -431,14 +432,14 @@ void HandleSend::process()
             {
                 // 获取文件信息
                 struct stat fileStat;
-                fstat(responseStatus[m_epollFd].fileMsgFd, &fileStat);
+                fstat(responseStatus[m_clientFd].fileMsgFd, &fileStat);
                 // 获取文件长度，作为消息体长度
                 responseStatus[m_clientFd].msgBodyLen = fileStat.st_size;
                 // 根据消息体构建消息首部
                 responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(std::to_string(responseStatus[m_clientFd].msgBodyLen), "file", to_string(responseStatus[m_clientFd].msgBodyLen - 1));
                 // 加入一个空行
                 responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
-                responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+                responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
                 // 设置标识，转换到发送数据的状态
                 responseStatus[m_clientFd].bodyType = FILE_TYPE;   // 设置消息体的类型
                 responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
