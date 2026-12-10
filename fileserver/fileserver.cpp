@@ -82,7 +82,8 @@ int WebServer::createListenFd(int port, const char *ip)
         return -3;
     }
     // 开始监听（设置等待连接队列最大长度为：5）
-    ret = listen(m_listenfd, 5);
+    // 监听套接字，backlog 用 SOMAXCONN（原来写 5，高并发时内核会直接丢弃排队连接）
+    ret = listen(m_listenfd, SOMAXCONN);
     if (ret != 0)
     {
         cout << outHead("error") << "套接字开启监听失败" << endl;

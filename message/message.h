@@ -66,15 +66,23 @@ public:
     // headLine 单选HTTP头部字符串：比如："Content-Type:text/html"
     void addHeaderOpt(const string &headLine)
     {
-        static istringstream lineStream; // 静态流对象复用
-        lineStream.str(headLine);        // 设置要解析字符串
+        // 注意：这里绝不能用 static 的 istringstream —— 线程池里多个工作线程会共享
+        // 同一个流对象，并发写同一份缓冲会导致解析出错、key 为空，进而 pop_back 断言崩溃
+        istringstream lineStream(headLine);
         string key, value;
-        lineStream >> key; // 读取键名（比如："Content-Type:"）
+        // 读取失败（空行或异常行）直接忽略，避免对空串做 pop_back
+        if (!(lineStream >> key) || key.empty())
+        {
+            return;
+        }
         key.pop_back();    // 移除键名末尾的冒号
         lineStream.get();  // 跳过冒号后面的空格
         // 读取剩余部分作为值（包含空格）
         getline(lineStream, value);
-        value.pop_back(); // 移除末尾\r字符（HTTP以\r\r结尾）
+        if (!value.empty() && value.back() == '\r')
+        {
+            value.pop_back(); // 移除末尾\r字符
+        }
 
         // 特殊处理重要头部字段
         if (key == "Content-Length")
@@ -129,7 +137,7 @@ public:
     string responseStatusCode;               // 响应状态码（比如：404等）
     string responseStatusDes;                // 状态描述（比如：OK，Not Found等）
     // 响应内容相关
-    MSGBODYTYPE bodyType;
+    MSGBODYTYPE bodyType = EMPTY_TYPE;
     string bodyFileName;
     // 消息体（状态行+头部）
     string beforeBodyMsg;
@@ -138,8 +146,8 @@ public:
     string msgBody;                  // HTML内容字符串
     unsigned long msgBodyLen = 0;    // HTML内容长度
     // 文本相应相关
-    int fileMsgFd;                    // 文件描述符
-    unsigned long curStatusHasSenLen; // 当前状态下已发送的数据长度
+    int fileMsgFd = -1;                 // 文件描述符
+    unsigned long curStatusHasSenLen = 0; // 当前状态下已发送的数据长度
 };
 
 #endif

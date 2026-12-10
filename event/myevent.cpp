@@ -1,4 +1,31 @@
 #include "myevent.h"
+#include <mutex>
+
+// 全局状态锁：
+// requestStatus / responseStatus 是四个工作线程共享的 unordered_map，
+// 并发 insert/erase/lookup 会破坏哈希表内部指针（表现为随机 SIGSEGV）。
+// 这里用粗粒度锁保证正确性，代价是多线程处理被串行化。
+// 想要真正并发，需要改成"每连接一份状态对象"，而不是按 fd 索引全局表。
+static std::mutex g_statusMutex;
+
+// 校验请求中的文件名：禁止空名、绝对路径、以及包含 .. 的相对路径，
+// 否则 /download/../xxx 或 /delete/../xxx 会穿越到项目目录之外（任意文件读取/删除）
+static bool isSafeFileName(const string &name)
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    if (name[0] == '/')
+    {
+        return false;
+    }
+    if (name.find("..") != string::npos)
+    {
+        return false;
+    }
+    return true;
+}
 
 // 请求状态映射表，键(文件描述符)，值（对应的Request对象）
 // 类静态成员的定义（不能加 static，否则会变成文件内私有的独立变量）
@@ -16,20 +43,42 @@ unordered_map<int, Response> EventBase::responseStatus;
 
 void AcceptConn::process()
 {
-    // 初始化客户端地址结构长度
-    clientAddrLen = sizeof(clientAddr);
-    // 接受新连接
-    int accFd = accept(m_listenFd, (sockaddr *)&clientAddr, &clientAddrLen);
-    if (accFd == -1)
+    // 监听套接字使用边缘触发（EPOLLET），必须循环 accept 直到 EAGAIN。
+    // 只 accept 一次的话，一次事件只取走一个连接，其余连接滞留在内核队列里，
+    // 队列满后新连接会被直接丢弃（高并发下大量请求失败）
+    while (true)
     {
-        cout << outHead("error") << "接受新连接失败" << endl;
-        return;
+        // 初始化客户端地址结构长度
+        clientAddrLen = sizeof(clientAddr);
+        // 接受新连接
+        int accFd = accept(m_listenFd, (sockaddr *)&clientAddr, &clientAddrLen);
+        if (accFd == -1)
+        {
+            // 队列已清空，这是 ET 模式下的正常退出条件
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                break;
+            }
+            // 被信号打断，继续取连接
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            cout << outHead("error") << "接受新连接失败 (errno=" << errno << ")" << endl;
+            break;
+        }
+        // 设置新连接为非阻塞模式
+        setNonBlocking(accFd);
+        // 文件描述符会被内核复用，先清掉上一个连接残留的状态，避免新旧请求串台
+        {
+            std::lock_guard<std::mutex> statusLock(g_statusMutex);
+            requestStatus.erase(accFd);
+            responseStatus.erase(accFd);
+        }
+        // 将新连接添加到epoll监听
+        addWaitFd(m_epollFd, accFd, true, true);
+        cout << outHead("info") << "接受新连接" << accFd << " 成功" << endl;
     }
-    // 设置新连接为非阻塞模式
-    setNonBlocking(accFd);
-    // 将新连接添加到epoll监听
-    addWaitFd(m_epollFd, accFd, true, true);
-    cout << outHead("info ") << "接受新连接" << accFd << " 成功" << endl;
 }
 // 处理接收数据事件
 /*
@@ -39,6 +88,8 @@ void AcceptConn::process()
 */
 void HandleRecv::process()
 {
+    // 保护全局 requestStatus / responseStatus：多线程并发访问会导致哈希表损坏
+    std::lock_guard<std::mutex> statusLock(g_statusMutex);
     // 记录开始处理事件的日志
     cout << outHead("info") << "开始处理客户端" << m_clientFd << " 的一个 HandleRecv 事件" << endl;
 
@@ -179,6 +230,8 @@ void HandleRecv::process()
                             { // 如果等于 "--" 加边界，进入下一个状态
                                 // 进入文件头处理状态
                                 requestStatus[m_clientFd].fileMsgStatus = FILE_HEAD; // 进入下一个状态
+                                // 新一次上传，清空上次残留的文件名（该字段用 += 累积）
+                                requestStatus[m_clientFd].recvFileName.clear();
                                 // 删除已处理的边界行
                                 requestStatus[m_clientFd].recvMsg.erase(0, endIndex + 2); // 将开始标志行删除（包括 /r/n）
                                 std::cout << outHead("info") << "客户端 " << m_clientFd << " 的 POST 请求体中找到文件头开始边界，正在处理文件头..." << std::endl;
@@ -213,17 +266,26 @@ void HandleRecv::process()
                                 if (strLine == "\r\n")
                                 {
                                     requestStatus[m_clientFd].fileMsgStatus = FILE_CONTENT;
+                                    // 同名文件应当覆盖而非追加：进入内容阶段时先截断建空文件，
+                                    // 后面的分块写入继续用 app 模式（否则每块都会重新截断，只剩最后一块）
+                                    if (!requestStatus[m_clientFd].recvFileName.empty())
+                                    {
+                                        ofstream truncFile("filedir/" + requestStatus[m_clientFd].recvFileName,
+                                                           ios::out | ios::trunc | ios::binary);
+                                    }
                                     cout << outHead("info") << "客户端" << m_clientFd << " 的 POST 请求体中文件头处理成功，正在接收并保存文件内容..." << endl;
                                     break;
                                 }
                                 // 查找filename字段
-                                // 查找 strLine 是否包含 filename
-                                endIndex == strLine.find("filename");
+                                // 注意必须用赋值：写成 == 会让 endIndex 沿用上一行 "\r\n" 的位置，
+                                // 使每一行都误判为包含 filename，erase 成空串后下面 operator[] 越界直接 abort
+                                endIndex = strLine.find("filename");
                                 if (endIndex != string::npos)
                                 {
                                     // 提取文件名
                                     strLine.erase(0, endIndex + std::string("filename=\"").size()); // 将真正 filename 前的所有字符删除
-                                    for (int i = 0; strLine[i] != '\"'; ++i)
+                                    // 边界保护：strLine 可能已被截断为空串，strLine[i] 越界会触发断言
+                                    for (size_t i = 0; i < strLine.size() && strLine[i] != '\"'; ++i)
                                     {
                                         // 保存文件名
                                         requestStatus[m_clientFd].recvFileName += strLine[i];
@@ -345,7 +407,7 @@ void HandleRecv::process()
         // 先删除监听的文件描述符
         deleteWaitFd(m_epollFd, m_clientFd);
         // 再关闭文件描述符
-        shutdown(m_clientFd, SHUT_RDWR);
+        shutdown(m_clientFd, SHUT_WR);
         close(m_clientFd);
         requestStatus.erase(m_clientFd);
     }
@@ -354,6 +416,8 @@ void HandleRecv::process()
 // 1.构建HTTP响应 2.发送响应数据 3.处理发送失败情况
 void HandleSend::process()
 {
+    // 保护全局 responseStatus：多线程并发访问会导致哈希表损坏
+    std::lock_guard<std::mutex> statusLock(g_statusMutex);
     cout << outHead("info") << "开始处理客户端 " << m_clientFd << " 的一个 HandleSend 事件" << endl;
     // 检查是否有等待处理的响应
     if (responseStatus.find(m_clientFd) == responseStatus.end())
@@ -364,6 +428,12 @@ void HandleSend::process()
     // 状态1：初始化响应
     if (responseStatus[m_clientFd].status == HANDLE_INIT)
     {
+        // 防御：连接关闭后 fd 可能被内核立即复用，新连接在 accept 时重置了状态，
+        // 而旧的发送任务仍在执行，此时 bodyFileName 为空，下面的 substr(1, ...) 会抛 out_of_range
+        if (responseStatus[m_clientFd].bodyFileName.empty())
+        {
+            return;
+        }
         // 解析请求类型和文件名
         string opera, filename;
         if (responseStatus[m_clientFd].bodyFileName == "/")
@@ -417,6 +487,15 @@ void HandleSend::process()
         else if (opera == "download")
         {
             // 文件下载请求
+            // 先校验文件名，防止 ../ 路径穿越读取项目外的任意文件
+            if (!isSafeFileName(filename))
+            {
+                cout << outHead("error") << "客户端 " << m_clientFd << " 的下载请求包含非法文件名，重定向到文件列表" << endl;
+                responseStatus[m_clientFd] = Response(); // 重置Response
+                responseStatus[m_clientFd].bodyFileName = "/redirect";
+                modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+                return;
+            }
             // 构建状态行
             responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
             responseStatus[m_clientFd].fileMsgFd = open(("filedir/" + filename).c_str(), O_RDONLY);
@@ -435,8 +514,8 @@ void HandleSend::process()
                 fstat(responseStatus[m_clientFd].fileMsgFd, &fileStat);
                 // 获取文件长度，作为消息体长度
                 responseStatus[m_clientFd].msgBodyLen = fileStat.st_size;
-                // 根据消息体构建消息首部
-                responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(std::to_string(responseStatus[m_clientFd].msgBodyLen), "file", to_string(responseStatus[m_clientFd].msgBodyLen - 1));
+                // 根据消息体构建消息首部（第3参是重定向地址，第4参才是 Content-Range，别传错位置）
+                responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(std::to_string(responseStatus[m_clientFd].msgBodyLen), "file", "", to_string(responseStatus[m_clientFd].msgBodyLen - 1));
                 // 加入一个空行
                 responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
                 responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
@@ -449,6 +528,15 @@ void HandleSend::process()
         }
         else if (opera == "delete")
         {
+            // 先校验文件名，防止 ../ 路径穿越删除项目外的任意文件
+            if (!isSafeFileName(filename))
+            {
+                cout << outHead("error") << "客户端 " << m_clientFd << " 的删除请求包含非法文件名，已拒绝" << endl;
+                responseStatus[m_clientFd] = Response();               // 重置Response
+                responseStatus[m_clientFd].bodyFileName = "/redirect"; // 重定向回文件列表
+                modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+                return;
+            }
             // 在本地删除文件
             int ret = remove(("filedir/" + filename).c_str());
             if (ret != 0)
@@ -476,10 +564,10 @@ void HandleSend::process()
             responseStatus[m_clientFd].beforeBodyMsg += getMessHeader("0", "html", "/", "");
             // 加入一个空行
             responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
-            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
-            // 设置标识，转换到发送数据的状态
-            responseStatus[m_clientFd].bodyType = FILE_TYPE;   // 设置消息体的类型
-            responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
+            responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+            // 重定向报文没有消息体，走 EMPTY_TYPE 分支即可完成发送
+            responseStatus[m_clientFd].bodyType = EMPTY_TYPE;  // 设置消息体的类型
+            responseStatus[m_clientFd].status = HANDLE_HEAD;   // 缺少这行会让 status 停在 HANDLE_INIT，while(1) 变成死循环
             responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置当前已发送的数据长度为0
             cout << outHead("info") << "客户端 " << m_clientFd << " 的响应报文是重定向报文，状态行和消息首部已构建完成" << endl;
         }
@@ -500,7 +588,7 @@ void HandleSend::process()
                 {
                     // 非EAGAIN错误表示发送失败
                     // 如果不是缓冲区满，设置发送失败状态，并退出循环
-                    requestStatus[m_clientFd].status = HANDLE_ERROR;
+                    responseStatus[m_clientFd].status = HANDLE_ERROR;
                     cout << outHead("error") << "发送响应体和消息首部时返回 -1 (errno = " << errno << ")" << endl;
                     break;
                 }
@@ -537,7 +625,7 @@ void HandleSend::process()
                     if (errno != EAGAIN)
                     {
                         // 如果不是缓冲区满，设置发送失败状态，并退出循环
-                        requestStatus[m_clientFd].status = HANDLE_ERROR;
+                        responseStatus[m_clientFd].status = HANDLE_ERROR;
                         cout << outHead("error") << "发送 HTML 消息体时返回 -1 (errno = " << errno << ")" << endl;
                         break;
                     }
@@ -557,14 +645,17 @@ void HandleSend::process()
             }
             else if (responseStatus[m_clientFd].bodyType == FILE_TYPE)
             {
-                // 获取已经发送的字节数，用来控制下面函数从那个地方开始发送
-                sentLen = sendfile(m_clientFd, responseStatus[m_clientFd].fileMsgFd, (off_t *)&sentLen, responseStatus[m_clientFd].msgBodyLen - sentLen);
-                if (sentLen == -1)
+                // 注意：sendfile 的返回值必须保留，不能先被 curStatusHasSenLen 覆盖，
+                // 否则错误检测失效且已发送长度永远不推进（会无限重发）
+                off_t sendOffset = static_cast<off_t>(responseStatus[m_clientFd].curStatusHasSenLen);
+                ssize_t sendRet = sendfile(m_clientFd, responseStatus[m_clientFd].fileMsgFd, &sendOffset,
+                                           responseStatus[m_clientFd].msgBodyLen - responseStatus[m_clientFd].curStatusHasSenLen);
+                if (sendRet == -1)
                 {
                     if (errno != EAGAIN)
                     {
                         // 如果不是缓冲区满，设置发送失败状态
-                        requestStatus[m_clientFd].status = HANDLE_ERROR;
+                        responseStatus[m_clientFd].status = HANDLE_ERROR;
                         cout << outHead("error") << "发送文件时返回 -1 (errno = " << errno << ")" << endl;
                         break;
                     }
@@ -572,7 +663,7 @@ void HandleSend::process()
                     break;
                 }
                 // 累加已经发送的数据长度
-                responseStatus[m_clientFd].curStatusHasSenLen += sentLen;
+                responseStatus[m_clientFd].curStatusHasSenLen += static_cast<unsigned long>(sendRet);
                 // 文件发送完成之后，重置 Response 为访问根目录的响应，向客户端传递文件列表
                 if (responseStatus[m_clientFd].curStatusHasSenLen >= responseStatus[m_clientFd].msgBodyLen)
                 {
@@ -597,6 +688,14 @@ void HandleSend::process()
         if (responseStatus[m_clientFd].status == HANDLE_ERROR)
         {
             // 如果是出错状态，退出 while 处理
+            break;
+        }
+        // 兜底：状态既不是 HEAD / BODY，也不是 ERROR（典型场景：连接关闭后 fd 被内核复用，
+        // 新连接在 accept 时 erase 了状态，而旧的发送任务仍在跑，读到的是全新的 HANDLE_INIT 对象）。
+        // 不在这里退出的话，while(1) 会三选一全不命中，纯空转把 CPU 打满。
+        if (responseStatus[m_clientFd].status == HANDLE_INIT ||
+            responseStatus[m_clientFd].status == HADNLE_COMPLATE)
+        {
             break;
         }
     }
