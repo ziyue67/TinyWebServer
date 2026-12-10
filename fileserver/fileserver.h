@@ -17,7 +17,7 @@ public:
     // 创建监听套接字
     int createListenFd(int port, const char *ip = nullptr);
     // 创建epoll实例
-    int creatEpoll();
+    int createEpoll();
     // 将监听套接字添加到epoll监控
     int epollAddListenFd();
     // 添加事件处理管道到epoll监控
@@ -29,11 +29,11 @@ public:
     // 主事件循环--等待并处理epoll事件
     int waitEpoll();
     // 创建线程池
-    int createThreadPoll(int threadNum = 8);
+    int createThreadPool(int threadNum = 8);
 
 private:
     int m_listenfd;            // 监听套接字描述符
-    sockaddr_in m_serverAddrl; // 服务器地址
+    sockaddr_in m_serverAddr; // 服务器地址
     static int m_epollfd;      // epoll文件描述符（静态共享）
     static bool isStop;        // 服务器停止标志（静态共享）
     static int eventHandlerPipe[2]; // 事件处理管理（统一事件源）：[0]读端 [1]写端

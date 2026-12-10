@@ -133,10 +133,10 @@ public:
     string bodyFileName;
     // 消息体（状态行+头部）
     string beforeBodyMsg;
-    int beforeBodyMsgLen;
+    int beforeBodyMsgLen = 0;
     // HTML响应相关
-    string msgBody;           // HTML内容字符串
-    unsigned long msgBodyLen; // HTML内容长度
+    string msgBody;                  // HTML内容字符串
+    unsigned long msgBodyLen = 0;    // HTML内容长度
     // 文本相应相关
     int fileMsgFd;                    // 文件描述符
     unsigned long curStatusHasSenLen; // 当前状态下已发送的数据长度

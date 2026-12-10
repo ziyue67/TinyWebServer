@@ -3,6 +3,8 @@ build/
 out/
 bin/
 obj/
+/main
+*.o
 *.obj
 *.exe
 *.dll

@@ -57,7 +57,8 @@ int ThreadPool::appendEvent(EventBase *event, const string eventType)
         cout << outHead("error") << "事件队列加锁失败" << endl;
         return -1;
     }
-    // 将事件添加到队列尾部
+    // 将事件添加到队列尾部（这里必须真正入队，否则信号量计数与队列长度不一致）
+    m_workQueue.push(event);
     ret = pthread_mutex_unlock(&queueLocker);
     if (ret != 0)
     {

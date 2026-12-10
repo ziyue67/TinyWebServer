@@ -1,11 +1,11 @@
 #include "myevent.h"
 
 // 请求状态映射表，键(文件描述符)，值（对应的Request对象）
-// 静态成员，所有事件处理类共享，用于跟踪每个连接的请求处理状态
-static unordered_map<int, Request> requestStatus;
+// 类静态成员的定义（不能加 static，否则会变成文件内私有的独立变量）
+unordered_map<int, Request> EventBase::requestStatus;
 // 响应状态映射表。键（文件描述符），值（对应的Response对象）
-// 静态成员，所有事件处理类共享，用于跟踪每个连接的响应处理状态
-static unordered_map<int, Response> responseStatus;
+// 类静态成员的定义
+unordered_map<int, Response> EventBase::responseStatus;
 
 // 处理新连接事件
 /*
@@ -61,8 +61,9 @@ void HandleRecv::process()
             requestStatus[m_clientFd].status = HANDLE_ERROR;
             break;
         }
-        // 如果缓冲区数据已经读完，退出读数据的状态
-        if (recvLen = -1)
+        // 接收出错：非阻塞模式下 EAGAIN/EWOULDBLOCK 表示暂无数据，需要重新注册等待
+        // 注意这里必须是比较，写成 if (recvLen = -1) 会把返回值覆盖成 -1 且恒为真
+        if (recvLen < 0)
         {
             if (errno != EAGAIN)
             {
@@ -329,7 +330,7 @@ void HandleRecv::process()
         }
     }
     // 请求处理完成后的清理工作
-    if (requestStatus[m_clientFd].status = HADNLE_COMPLATE)
+    if (requestStatus[m_clientFd].status == HADNLE_COMPLATE)
     {
         // 如果请求处理完成，将该套接字对应的请求删除
         cout << outHead("info") << "客户端 " << m_clientFd << " 的请求消息处理成功" << endl;
@@ -404,7 +405,9 @@ void HandleSend::process()
             responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(to_string(responseStatus[m_clientFd].msgBodyLen), "html");
             // 加入一个空行
             responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
-            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+            // 发送阶段用的是 beforeBodyMsgLen（状态行+首部的字节数），必须在这里赋值；
+            // msgBodyLen 要保留为 HTML 正文长度，不能覆盖成首部长度
+            responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
             // 设置标识、转换到发送数据的状态
             responseStatus[m_clientFd].bodyType = HTML_TYPE;
             responseStatus[m_clientFd].status = HANDLE_HEAD;
@@ -483,7 +486,8 @@ void HandleSend::process()
     while (1)
     {
         long long sentLen = 0;
-        if (responseStatus[m_clientFd].status = HANDLE_HEAD)
+        // 注意：必须是比较，否则每次进入都会把状态强制改回 HANDLE_HEAD，头部会被重复发送
+        if (responseStatus[m_clientFd].status == HANDLE_HEAD)
         {
             // 开始发送消息体之前的所有数据
             sentLen = responseStatus[m_clientFd].curStatusHasSenLen;
@@ -725,11 +729,12 @@ string HandleSend::getMessHeader(const string contentLenght, const string conten
     if (contentType != "")
     {
 
-        if (contentType != "html")
+        // 注意：这里判断的是 contentType，不是 contentLenght（原来两个分支写反了）
+        if (contentType == "html")
         {
             headerOpt += "Content-Type: text/html;charset=UTF-8\r\n"; // 发送网页时指定的类型
         }
-        else if (contentLenght != "file")
+        else if (contentType == "file")
         {
             headerOpt += "Content-Type: application/octet-stream\r\n"; // 发送文件时指定的类型
         }
