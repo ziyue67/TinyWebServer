@@ -17,13 +17,13 @@
 using namespace std;
 
 template <typename T>
-class BlockQuene
+class BlockQueue
 {
 public:
-    explicit BlockQuene(size_t capacity = 4096)
+    explicit BlockQueue(size_t capacity = 4096)
         : m_items(capacity), m_capacity(capacity ? capacity : 1),
           m_head(0), m_tail(0), m_size(0), m_close(false) {}
-    ~BlockQuene() { close(); }
+    ~BlockQueue() { close(); }
 
     // 队列满时阻塞等待，被 close 唤醒后返回 false
     bool push(const T &iteam){
