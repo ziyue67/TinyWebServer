@@ -56,7 +56,7 @@ public:
     void attachToStdStreams();
     void detachFromStdStreams(); // 恢复 std::cout / std::cerr 原缓冲区
     // 直接写日志，异步模式下会入队；同步模式下直接
-    void write(LogLevel level, const char *msg);
+    void write(LogLevel level, const string &msg);
     void flush(); // 刷新缓冲区，确保日志落盘
     // 停止异步线程并关闭文件；可重复调用
     void shutdown();
@@ -77,28 +77,29 @@ private:
     bool openFileLocked(bool appendDateSuffix);
     // 异步线程主体
     void asyncWorker();
-
     // 真正把一行写进文件
-    void writeToFIleLocker(const string &msg);
+    void writeToFileLocked(const std::string &msg);
 
-    string m_basePath; // 文件名前缀
-    string m_curPath;  // 当前实际文件路径
-    FILE *m_fp;        // 当前文件句柄
-    LogLevel m_level;  // 等级下限
-    long m_maxLines;   // 单文件最大行数
-    long m_lines;      // 当前文件已写行数
-    int m_today;       // 当前文件对应的日期（yyyyMMdd）
-    int m_seq;         // 当前文件序号（超过最大行数时递增）
+    std::string m_basePath; // 文件名前缀
+    std::string m_curPath;  // 当前实际文件路径
+    FILE *m_fp;             // 当前文件句柄
+    LogLevel m_level;       // 等级下限
+    long m_maxLines;        // 单文件行数上限
+    long m_lines;           // 当前文件已写行数
+    int m_today;            // 当前文件对应的日期（yyyyMMdd）
+    int m_seq;              // 同日内的滚动序号
 
-    bool m_async;                           // 是否异步写入
-    unique_ptr<BlockQuene<string>> m_queue; // 异步队列
-    thread m_thread;                        // 异步线程
-    bool m_running;                         // 异步线程是否运行中
-    std::mutex m_mutex;                     // 互斥锁，保护文件句柄和行数等成员变量
-    unsigned long m_dropped;                // 异步队列满时丢弃的日志条数
-    LogStreamBuf *m_streamBuf;              // 标准流接管用的缓冲区
-    streambuf *m_oldCoutBuf;                // std::cout 原缓冲区
-    streambuf *m_oldCerrBuf;                // std::cerr 原缓冲区
+    bool m_async; // 是否异步
+    // 队列含互斥量与条件变量，不可拷贝，用指针持有以便按配置重建
+    std::unique_ptr<BlockQueue<std::string>> m_queue;
+    std::thread m_thread;    // 异步写线程
+    bool m_running;          // 异步线程运行标志
+    std::mutex m_mutex;      // 保护文件句柄与计数
+    unsigned long m_dropped; // 队列满被丢弃的条数
+
+    LogStreamBuf *m_teeBuf;    // 接管标准流时创建的缓冲区
+    std::streambuf *m_oldCout; // 原 std::cout 缓冲区
+    std::streambuf *m_oldCerr; // 原 std::cerr 缓冲区
 
     friend class LogStreamBuf; // 让缓冲区类访问私有成员
 };
