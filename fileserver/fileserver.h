@@ -9,7 +9,9 @@
 #include <netinet/in.h>
 #include <unistd.h>
 #include <sys/socket.h>
-
+#include <sys/epoll.h>
+#include <cerrno>
+#include "../timer/lst_timer.h"
 #define MAX_RESEVENT_SIZE 1024 // epoll_wait单次返回的最大事件数
 
 class WebServer
@@ -33,6 +35,8 @@ public:
     int waitEpoll();
     // 创建线程池
     int createThreadPool(int threadNum = 8);
+    int initModules(int idleTimeoutSec);
+    TimerList *timerList;
 
 private:
     int m_listenfd;            // 监听套接字描述符

@@ -7,6 +7,10 @@
 // 这里用粗粒度锁保证正确性，代价是多线程处理被串行化。
 // 想要真正并发，需要改成"每连接一份状态对象"，而不是按 fd 索引全局表。
 static std::mutex g_statusMutex;
+// 定时器与 epoll 句柄：由 WebServer 在启动时通过 bind 系列函数注入
+static TimerList *g_timerList = nullptr;
+static int g_idleTimeout = 60;
+static int g_epollFd = -1;
 
 // 校验请求中的文件名：禁止空名、绝对路径、以及包含 .. 的相对路径，
 // 否则 /download/../xxx 或 /delete/../xxx 会穿越到项目目录之外（任意文件读取/删除）
@@ -852,3 +856,6 @@ string HandleSend::getMessHeader(const string contentLenght, const string conten
     headerOpt += "Connection: keep-alive\r\n";
     return headerOpt;
 }
+// ==================================================================
+// 定时器注入 + 统一关闭 + 信号处理
+// ==================================================================

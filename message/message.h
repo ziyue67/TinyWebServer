@@ -148,6 +148,11 @@ public:
     // 文本相应相关
     int fileMsgFd = -1;                 // 文件描述符
     unsigned long curStatusHasSenLen = 0; // 当前状态下已发送的数据长度
+    // ↓↓ 从这里往下加 4 行 ↓↓
+    string rangeHeader;       // 客户端请求头里的 Range 原值，如 "bytes=1000-1999"
+    long long sendOffset = 0; // 本次发送的起始偏移
+    long long sendCount = 0;  // 本次发送的字节数
+    string rawQuery;          // 原始 URL 的查询串（/upload/status 取 hash 用）
 };
 
 #endif

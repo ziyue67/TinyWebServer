@@ -13,6 +13,7 @@
 
 #include "../message/message.h"
 #include "../utils/utils.h"
+#include "../timer/lst_timer.h"
 // 定义基类：事件处理基类
 // 提供所有事件处理类的公共接口和共享数据
 class EventBase
@@ -33,6 +34,10 @@ public:
     // 事件处理接口
     // 纯虚函数，派生类必须实现具体的处理逻辑
     virtual void process() = 0;
+    // 统一关闭连接：摘定时器、清状态表、摘 epoll、关套接字
+    static void closeConnection(int epollFd, int fd);
+    // 关闭所有仍在登记的连接（退出前调用）
+    static void closeAll(int epollFd);
 };
 class AcceptConn : public EventBase
 {
@@ -56,11 +61,19 @@ private:
 class HandleSig : public EventBase
 {
 public:
-    HandleSig(int epollFd) : EventBase() {}
+    HandleSig(int epollFd, int pipeReadFd, TimerList *timerList)
+        : m_epollFd(epollFd), m_pipeReadFd(pipeReadFd), m_timerList(timerList) {}
     virtual ~HandleSig() {}
-    // 信号处理函数
-    virtual void process() override {}
+
+    // 从管道读出信号值；SIGALRM 触发定时器到期检查
+    virtual void process() override;
+
+private:
+    int m_epollFd;          // epoll 实例，关闭超时连接时要用
+    int m_pipeReadFd;       // 统一事件源管道的读端
+    TimerList *m_timerList; // 定时器链表
 };
+
 // 定义：处理接收数据事件
 // 接收数据事件处理类
 // 处理客户端套接字上的可读事件
@@ -119,4 +132,10 @@ private:
     int m_clientFd; // 客户端套接字文件描述符
     int m_epollFd;  // epoll实例文件描述符
 };
+
+// 由 WebServer 启动时注入全局定时器与 epoll 句柄
+void bindTimerList(TimerList *timerList, int timeoutSec);
+void bindEpollFd(int epollFd);
+// 刷新指定连接的空闲超时
+void touchConnTimer(int fd);
 #endif
