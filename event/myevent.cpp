@@ -1,6 +1,6 @@
 #include "myevent.h"
 #include <mutex>
-
+using namespace std;
 // 全局状态锁：
 // requestStatus / responseStatus 是四个工作线程共享的 unordered_map，
 // 并发 insert/erase/lookup 会破坏哈希表内部指针（表现为随机 SIGSEGV）。
@@ -851,7 +851,7 @@ string HandleSend::getMessHeader(const string contentLenght, const string conten
     // 添加文件范围的字段
     if (contentRange != "")
     {
-        headerOpt += "Content-Range: 0-" + contentRange + "\r\n";
+        headerOpt += "Content-Range: " + contentRange + "\r\n";     
     }
     headerOpt += "Connection: keep-alive\r\n";
     return headerOpt;

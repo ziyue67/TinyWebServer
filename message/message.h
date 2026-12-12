@@ -124,35 +124,60 @@ public:
     // 文件上传相关
     string recvFileName;             // 接收到文件名称
     FILEMSGBODYSTATUS fileMsgStatus; // 文件消息体处理状态
+
+    // 表单与登录相关（application/x-www-form-urlencoded）
+    long long contentLength = 0;     // 远端写成了 contentLengh，少一个 t
+    unordered_map<string, string> formFields; // 解析后的表单字段
+    string sessionToken;                      // Cookie 里的 sessionid
+    string authUser;                          // 认证涉及的用户名
+    bool authOk = false;                      // 是否通过
+    string authMsg;                           // 失败原因
 };
 class Response : public Message
 {
 public:
-    Response() : Message()
-    {
-    }
+    Response() : Message() {} // 构造函数
 
 public:
-    string responseHttpVersion = "HTTP/1.1"; // HTTP协议版本
-    string responseStatusCode;               // 响应状态码（比如：404等）
-    string responseStatusDes;                // 状态描述（比如：OK，Not Found等）
+    // 状态行字段
+    std::string responseHttpVersion = "HTTP/1.1"; // HTTP协议版本
+    std::string responseStatusCode;               // 响应状态码（比如：404等）
+    std::string responseStatusDes;                // 状态描述（比如：OK，Not Found等）
+
     // 响应内容相关
-    MSGBODYTYPE bodyType = EMPTY_TYPE;
-    string bodyFileName;
+    MSGBODYTYPE bodyType;
+    std::string bodyFileName;
+
     // 消息体（状态行+头部）
-    string beforeBodyMsg;
-    int beforeBodyMsgLen = 0;
+    std::string beforeBodyMsg;
+    int beforeBodyMsgLen;
+
     // HTML响应相关
-    string msgBody;                  // HTML内容字符串
-    unsigned long msgBodyLen = 0;    // HTML内容长度
-    // 文本相应相关
-    int fileMsgFd = -1;                 // 文件描述符
-    unsigned long curStatusHasSenLen = 0; // 当前状态下已发送的数据长度
-    // ↓↓ 从这里往下加 4 行 ↓↓
-    string rangeHeader;       // 客户端请求头里的 Range 原值，如 "bytes=1000-1999"
-    long long sendOffset = 0; // 本次发送的起始偏移
-    long long sendCount = 0;  // 本次发送的字节数
-    string rawQuery;          // 原始 URL 的查询串（/upload/status 取 hash 用）
+    std::string msgBody;      // HTML内容字符串
+    unsigned long msgBodyLen; // HTML内容长度
+
+    // 文件响应相关
+    int fileMsgFd; // 文件描述符
+
+    // 发送状态跟踪
+    unsigned long curStatusHasSenLen; // 当前状态下已发送的数据长度
+
+    // 认证与响应头扩展
+    bool authRequest = false; // 是否是一次登录/注册的提交（区分 GET 页面与 POST 提交）
+    bool authOk = false;      // 提交是否成功
+    std::string authUser;     // 提交对应的用户名
+    std::string authMsg;      // 失败提示
+    std::string setCookie;    // 需要下发的 Set-Cookie 值
+    std::string sessionToken; // 本次请求携带的 sessionid（用于注销与显示登录态）
+    std::string contentType;  // 由文件扩展名推导出的 Content-Type
+
+    // 断点下载（Range）相关
+    std::string rangeHeader;  // 客户端请求头里的 Range 原值，如 "bytes=1000-1999"
+    long long sendOffset = 0; // 本次实际发送的起始偏移
+    long long sendCount = 0;  // 本次实际发送的字节数
+
+    // 原始查询串（bodyFileName 已去掉 ? 之后的部分，这里保留给 /upload/status 用）
+    std::string rawQuery;
 };
 
 #endif

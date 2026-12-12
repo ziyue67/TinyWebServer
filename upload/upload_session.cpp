@@ -27,7 +27,7 @@ namespace // 命名空间
         {
             return "";
         }
-        if (base.find('/') != string::npos || base.find('\0') != string::npos)
+        if (base.find('\\') != string::npos || base.find('\0') != string::npos)
         {
             return "";
         }
