@@ -6,6 +6,8 @@
 #include <cstdlib>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/time.h>   // gettimeofday：日志行时间戳
+#include <cstdio>       // snprintf
 #include <iostream>
 
 namespace
@@ -78,6 +80,49 @@ namespace
         }
         return LV_INFO;
     }
+// 日志级别 -> 前缀里的标记串
+const char *levelName(LogLevel lv)
+{
+    switch (lv)
+    {
+    case LV_DEBUG:
+        return "debu";
+    case LV_WARN:
+        return "warn";
+    case LV_ERROR:
+    case LV_FATAL:
+        return "erro";
+    case LV_INFO:
+    default:
+        return "info";
+    }
+}
+
+// 日志行前缀：时:分:秒.微秒 年-月-日 [级别]:
+string linePrefix(LogLevel lv)
+{
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    struct tm tmv;
+    localtime_r(&tv.tv_sec, &tmv);
+    char stamp[64] = {0};
+    snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%06ld %d-%02d-%02d [%s]: ",
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (long)tv.tv_usec,
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, levelName(lv));
+    return stamp;
+}
+
+// 从 cout 抓来的文本已经自带 outHead 的 "时间 [级别]: " 前缀，不能再加一层
+bool alreadyHasPrefix(const string &msg)
+{
+    return msg.find("[erro]") != string::npos ||
+           msg.find("[error]") != string::npos ||
+           msg.find("[info]") != string::npos ||
+           msg.find("[warn]") != string::npos ||
+           msg.find("[debu]") != string::npos ||
+           msg.find("[init]") != string::npos;
+}
+
 }
 // ---------------------------------------------------------------------------
 // 标准流接管缓冲区：一份数据同时写到控制台和日志队列
@@ -300,15 +345,22 @@ void Log::write(LogLevel level, const std::string &msg){
     if(level <m_level ||msg.empty()){
         return;
     }
+    // 统一加前缀：时间戳 + 级别。从 cout 抓来的文本自带 outHead 前缀，不重复加
+    std::string line = msg;
+    if(!alreadyHasPrefix(line)){
+        line = linePrefix(level) + line;
+    }
     if(!m_async){
         std::lock_guard<std::mutex> lk(m_mutex);
         if(!rotateIfNeededLocked()){
             return;
         }
-        writeToFileLocked(msg);
+        writeToFileLocked(line);
+        // 原来少了这句：同步写完还往下走，又往异步队列塞一份
+        return;
     }
     // 异步模式：队列满直接丢弃并计数，不让日志拖住业务线程
-    if(!m_queue->tryPush(msg)){
+    if(!m_queue->tryPush(line)){
         ++m_dropped;
     }
 }
@@ -318,12 +370,16 @@ void Log::asyncWorker(){
     unsigned long sinceFlush = 0;
     // pop 在队列关闭且为空时返回 false，据此退出线程
     while(m_queue->pop(msg)){
-        std::lock_guard<std::mutex> lk(m_mutex);
-        if (!rotateIfNeededLocked())
+        // 必须用一层内嵌作用域把锁释放掉：
+        // 下面 flush 那段还要再锁同一个 m_mutex，std::mutex 不可重入，会死锁
         {
-           continue; // 轮转失败，丢弃本条日志
+            std::lock_guard<std::mutex> lk(m_mutex);
+            if (!rotateIfNeededLocked())
+            {
+               continue; // 轮转失败，丢弃本条日志
+            }
+            writeToFileLocked(msg);
         }
-        writeToFileLocked(msg);
         // 攒够一批或队列暂时空了才刷盘，避免每条都 fsync 级别抖动
         if(++sinceFlush >=256 ||m_queue->empty()){
             std::lock_guard<std::mutex> lk(m_mutex);
