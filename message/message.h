@@ -87,7 +87,7 @@ public:
         // 特殊处理重要头部字段
         if (key == "Content-Length")
         {
-            contentLengh = stoll(value); // 转换内容长度为数值
+            contentLength = stoll(value); // 转换内容长度为数值
         }
         else if (key == "Content-Type")
         {
@@ -119,14 +119,14 @@ public:
     string rquestResourse; // 请求资源路径
     string httpVersion;    // HTTP协议版本
     // 请求体相关
-    long long contentLengh = 0; // 消息体长度（来自Content-Length头部）
+    long long contentLength = 0; // 消息体长度（来自Content-Length头部）
     long long msgBodyRecvLen;   // 已接收的消息体长度
     // 文件上传相关
     string recvFileName;             // 接收到文件名称
     FILEMSGBODYSTATUS fileMsgStatus; // 文件消息体处理状态
 
     // 表单与登录相关（application/x-www-form-urlencoded）
-    long long contentLength = 0;     // 远端写成了 contentLengh，少一个 t
+
     unordered_map<string, string> formFields; // 解析后的表单字段
     string sessionToken;                      // Cookie 里的 sessionid
     string authUser;                          // 认证涉及的用户名

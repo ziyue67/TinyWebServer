@@ -117,13 +117,13 @@ public:
     void getFileVec(const string dirName, vector<string> &resVec);
     /**
      *@brief 构造HTTP消息头
-     @param contentLenght 消息体长度
+     @param contentLength 消息体长度
      @param contentType 消息体类型
      @param redirectLocation 重写向位置（可选）
      @param contentRange 内容范围（可选）
      @param 格式化之后的消息头字符串
      */
-    string getMessHeader(const string contentLenght,
+    string getMessHeader(const string contentLength,
                          const string contentType,
                          const string redirectLocation = "",
                          const string contentRange = "");

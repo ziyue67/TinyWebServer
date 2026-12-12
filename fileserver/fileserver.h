@@ -36,6 +36,8 @@ public:
     // 创建线程池
     int createThreadPool(int threadNum = 8);
     int initModules(int idleTimeoutSec);
+    // 关闭所有仍在登记的连接（退出前调用）
+    void closeAllConnections();
     TimerList *timerList;
 
 private:

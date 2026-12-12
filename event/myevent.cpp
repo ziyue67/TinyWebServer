@@ -822,18 +822,18 @@ void HandleSend::getFileVec(const string dirName, vector<string> &resVec)
  * @param contentRange 内容范围（可选）
  * @param 格式化之后的消息头字符串
  */
-string HandleSend::getMessHeader(const string contentLenght, const string contentType, const string redirectLocation, const string contentRange)
+string HandleSend::getMessHeader(const string contentLength, const string contentType, const string redirectLocation, const string contentRange)
 {
     string headerOpt;
     // 添加消息体长度字段
-    if (contentLenght != "")
+    if (contentLength != "")
     {
-        headerOpt += "Content-Length: " + contentLenght + "\r\n";
+        headerOpt += "Content-Length: " + contentLength + "\r\n";
     }
     if (contentType != "")
     {
 
-        // 注意：这里判断的是 contentType，不是 contentLenght（原来两个分支写反了）
+        // 注意：这里判断的是 contentType，不是 contentLength（原来两个分支写反了）
         if (contentType == "html")
         {
             headerOpt += "Content-Type: text/html;charset=UTF-8\r\n"; // 发送网页时指定的类型
