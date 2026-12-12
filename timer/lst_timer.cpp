@@ -42,12 +42,15 @@ void TimerList::insertLocked(Node *node)
     pos->next = node;
 }
 
+// 只把节点从链表上摘下来，不释放内存、不动 m_index：
+// 调用方还要接着用这个 node（adjust 要改 expire 再插回去），
+// 所以 erase 和 delete 由调用方自己负责，否则 adjust 会 use-after-free
 void TimerList::detachLocked(Node *node)
 {
     node->prev->next = node->next;
     node->next->prev = node->prev;
-    m_index.erase(node->fd);
-    delete node;
+    node->prev = nullptr;
+    node->next = nullptr;
 }
 
 void TimerList::add(int fd, int timeoutSec, Callback cb)
@@ -121,13 +124,15 @@ void TimerList::remove(int fd)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_index.find(fd);
-    if (it != m_index.end())
+    // 原来写成 != 了：找到时反而直接返回，找不到时又去解引用 end()，必崩
+    if (it == m_index.end())
     {
         return;
     }
-    detachLocked(it->second);
-    delete it->second;
+    Node *node = it->second;
+    detachLocked(node);
     m_index.erase(it);
+    delete node;
 }
 
 void TimerList::tick()

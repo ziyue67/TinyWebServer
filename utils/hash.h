@@ -19,11 +19,15 @@ inline string simpleHash(const string &salt, const string &password)
     uint64_t h = 1469598103934665603ULL; // FNV-1a 64 位初始值
     string data = salt + ":" + password;
     for (size_t i = 0; i < data.size();i++){
-        h ^ (unsigned char)data[i];
+        // 原来少了 =，这句算完就丢了：h 只被乘了 data.size() 次，
+        // 于是散列值只跟"盐+口令"的长度有关，内容不同也会撞成同一个值
+        h ^= (unsigned char)data[i];
         h *= 1099511628211ULL;
     }
     char buf[20];
-    snprintf(buf, size(buf), "016llx", (unsigned long long)h);
+    // 原写成 size(buf)：C++11 没有 std::size，编译直接报错；
+    // 格式串还漏了 %，会让所有口令都散列成字面量 "016llx"（等于不校验密码）
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
     return buf;
 }
 // 生成 2n 位十六进制随机串（会话 token、盐）
@@ -37,7 +41,8 @@ inline string randomHex(size_t bytes){
     string out;
     out.reserve(bytes * 2);
     for (size_t i = 0; i < bytes * 2;++i){
-        out.push_back(kHex[rand() * 0x0F]);
+        // 原写成 rand() * 0x0F：下标最大到 15*RAND_MAX，越界读堆内存
+        out.push_back(kHex[rand() & 0x0F]);
     }
     return out;
 }

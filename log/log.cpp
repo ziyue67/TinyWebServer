@@ -50,7 +50,8 @@ namespace
                     }
                     continue; // 已存在且是目录，继续
                 }
-                if (mkdir(dir.c_str(), 0755) != 0)
+                // 目录可能刚被别的进程建好，EEXIST 不算失败
+                if (mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
                 {
                     return false; // 创建失败
                 }
@@ -62,7 +63,8 @@ namespace
     // 从日志文本里粗略识别等级：原代码的 outHead() 已经在行首写了 [erro]/[info] 这类标记
     LogLevel sniffLevel(const string &line)
     {
-        if (line.find("[erro]") != string::npos)
+        // 只认 "[erro]" 会把它判成 DEBUG，等级为 INFO 时错误日志被整条丢掉
+        if (line.find("[erro]") != string::npos || line.find("[error]") != string::npos)
         {
             return LV_ERROR;
         }
@@ -70,11 +72,11 @@ namespace
         {
             return LV_WARN;
         }
-        if (line.find("[info]") != string::npos)
+        if (line.find("[debu]") != string::npos)
         {
-            return LV_INFO;
+            return LV_DEBUG;
         }
-        return LV_DEBUG;
+        return LV_INFO;
     }
 }
 // ---------------------------------------------------------------------------
@@ -228,7 +230,9 @@ bool Log::openFileLocked(bool appendDateSuffix)
     time_t now = time(nullptr);
     struct tm tmv;
     localtime_r(&now, &tmv);
-    sprintf(datePart, ".%04d%02d%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    // 用 snprintf 限长；点号由下面的 path += "." 补，格式串里不用再带
+    snprintf(datePart, sizeof(datePart), "%04d%02d%02d",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
     string path = m_basePath;
     if (appendDateSuffix)
     {
@@ -247,7 +251,9 @@ bool Log::openFileLocked(bool appendDateSuffix)
         mkedDirs(m_basePath.substr(0, slash));
     }
     m_fp = fopen(path.c_str(), "a");
-    if (m_fp = nullptr)
+    // 原写成 if (m_fp = nullptr)：把刚打开的文件句柄覆盖成空指针，
+    // 于是 fopen 失败也发现不了、成功也全被丢掉，一行日志都写不出去
+    if (m_fp == nullptr)
     {
         return false;
     }
@@ -257,8 +263,9 @@ bool Log::openFileLocked(bool appendDateSuffix)
     return true;
 }
 bool Log::rotateIfNeededLocked(){   // 调用前需持有 m_mutex
+    // 按本地参考版：文件没打开就顺手打开；原来 return false 会让日志从此再也写不出去
     if(m_fp == nullptr){
-        return false;
+        return openFileLocked(true);
     }
     // 1：跨天换文件
     int todat = todayInt();
@@ -348,7 +355,9 @@ void Log::attachToStdStreams(){
 }
 
 void Log::detachFromStdStreams(){
-     if (m_teeBuf != nullptr)
+    // 原来写成 != nullptr：已经接管时直接返回（不还原、不释放），
+    // 没接管时反而去解引用空指针，进程一退出就段错误
+    if (m_teeBuf == nullptr)
     {
         return;
     }

@@ -48,7 +48,8 @@ bool UserAuth::init(const string &storePath)
         return saveLocked();
     }
     LOGI << "用户存储 " << m_storePath << " 已加载，共 " << m_users.size() << " 个账号";
-    return false;
+    // 加载成功必须返回 true：原来写成 false，以后谁按返回值判断初始化是否成功都会误判
+    return true;
 }
 
 bool UserAuth::loadLocked()
@@ -63,7 +64,9 @@ bool UserAuth::loadLocked()
         if(!line.empty() &&line[line.size()-1]=='\r'){
             line.pop_back();
         }
-        if(line.empty()){
+        // 按本地参考版：跳过 # 开头的注释行。
+        // 存储文件第一行是 "# 用户名\t盐\t口令散列"，不跳过会被当成一条账号解析出来
+        if(line.empty() || line[0] == '#'){
             continue;
         }
 

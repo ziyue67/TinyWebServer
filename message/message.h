@@ -75,7 +75,12 @@ public:
         {
             return;
         }
-        key.pop_back();    // 移除键名末尾的冒号
+        // 头部行形如 "Content-Length: 100"，key 末尾是冒号；
+        // 万一这行没有冒号，不能无条件删字符，否则会吃掉键名最后一个字母
+        if (key.back() == ':')
+        {
+            key.pop_back();
+        }
         lineStream.get();  // 跳过冒号后面的空格
         // 读取剩余部分作为值（包含空格）
         getline(lineStream, value);
