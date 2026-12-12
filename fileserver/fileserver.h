@@ -5,7 +5,7 @@
 #include <sys/types.h>                // 基本系统数据类型
 #include <stdexcept>                  // 标准异常类
 #include <errno.h>                    // 错误号定义
-#include "../threadpool/theradpool.h" // 自定义线程池
+#include "../threadpool/threadpool.h" // 自定义线程池
 #include <netinet/in.h>
 #include <unistd.h>
 #include <sys/socket.h>

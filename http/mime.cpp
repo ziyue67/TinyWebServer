@@ -94,8 +94,8 @@ string extensionOf(const string &fileName)
     }
     return ext;
 }
-// 根据扩展名返回 MIME 类型，未识别时返回 application/octet-stream
-string mimeByExtension(const string &ext)
+// 按扩展名查 MIME，未命中返回 nullptr
+const char *mimeByExtension(const string &ext)
 {
     if (ext.empty())
     {
@@ -112,9 +112,11 @@ string mimeByExtension(const string &ext)
 }
 // 生成完整的 Content-Type 头值
 // 文本类类型会自动追加 "; charset=UTF-8"
-string mineTypeOf(const string &fileName)
+string mimeTypeOf(const string &fileName)
 {
-    const char *type = mimeByExtension(extensionOf(fileName.c_str())).c_str();
+    // 原来对返回的临时 string 取 .c_str()，语句一结束临时对象就析构，
+    // type 立刻悬空；而且拿不到 nullptr，下面 if (type == nullptr) 永远不成立
+    const char *type = mimeByExtension(extensionOf(fileName));
     if (type == nullptr)
     {
         // 未知类型统一按二进制流处理，浏览器会走下载

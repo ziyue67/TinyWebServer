@@ -114,14 +114,17 @@ void UploadManager::mergeInto(vector<Range> &ranges, const Range &one)
     Range merged = one; // 待合并的区间
     size_t endPos = pos;
     // 跳过完全落在 merged 之后且不与它相邻的区间
-    while (endPos < ranges.size() && ranges[endPos].start - 1 <= merged.end + 1)
+    while (endPos < ranges.size() && ranges[endPos].start <= merged.end + 1)
     {
-        // 与 merged 相交或相邻
         if (ranges[endPos].start < merged.start)
         {
-            merged.start = ranges[endPos].start; // 更新起点
+            merged.start = ranges[endPos].start;
         }
-        ++endPos; // 跳过
+        if (ranges[endPos].end > merged.end)
+        {
+            merged.end = ranges[endPos].end;
+        }
+        ++endPos;
     }
     ranges.erase(ranges.begin() + pos, ranges.begin() + endPos); // 删除 pos 到 endPos-1 的区间
     ranges.insert(ranges.begin() + pos, merged);                 // 插入合并后的区间

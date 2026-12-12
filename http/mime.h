@@ -13,11 +13,12 @@ using namespace std;
 #include <cstring>
 // 取文件名的小写扩展名（不含点），没有扩展名时返回空串
 string extensionOf(const string &fileName);
-// 根据扩展名返回 MIME 类型，未识别时返回 application/octet-stream
-string mimeByExtension(const string &ext);
+// 按扩展名查 MIME，未命中返回 nullptr
+// （原来写 string 却 return nullptr，是把 nullptr 塞进 std::string，必崩）
+const char *mimeByExtension(const string &ext);
 
 // 生成完整的 Content-Type 头值
 // 文本类类型会自动追加 "; charset=UTF-8"
-string mineTypeOf(const string &fileName);
+string mimeTypeOf(const string &fileName);
 
 #endif

@@ -1,4 +1,4 @@
-#include "theradpool.h"
+#include "threadpool.h"
 
 ThreadPool::ThreadPool(int threadNum)
     : m_threadNum(threadNum)

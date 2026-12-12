@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include "../db/user_auth.h"          // UserAuth::instance()
 #include "../upload/upload_session.h" // UploadManager::instance()
+#include "../log/log.h"               // LOGE / LOGI 流式日志宏
 // 静态成员初始化
 int WebServer::m_epollfd = -1;
 bool WebServer::isStop = false;
@@ -79,7 +80,7 @@ int WebServer::createListenFd(int port, const char *ip)
     m_listenfd = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listenfd < 0)
     {
-        cout << outHead("error") << "套接字创建失败" << endl;
+        LOGE << "套接字创建失败";
         return -1;
     }
     // 保存函数执行的返回结果
@@ -89,7 +90,7 @@ int WebServer::createListenFd(int port, const char *ip)
     ret = setsockopt(m_listenfd, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, sizeof(reuseAddr));
     if (ret != 0)
     {
-        cout << outHead("error") << "套接字设置地址重用失败" << endl;
+        LOGE << "套接字设置地址重用失败";
         return -2;
     }
 
@@ -97,7 +98,7 @@ int WebServer::createListenFd(int port, const char *ip)
     ret = bind(m_listenfd, (sockaddr *)&m_serverAddr, sizeof(m_serverAddr));
     if (ret != 0)
     {
-        cout << outHead("error") << "套接字绑定地址失败" << endl;
+        LOGE << "套接字绑定地址失败";
         return -3;
     }
     // 开始监听（设置等待连接队列最大长度为：5）
@@ -105,7 +106,7 @@ int WebServer::createListenFd(int port, const char *ip)
     ret = listen(m_listenfd, SOMAXCONN);
     if (ret != 0)
     {
-        cout << outHead("error") << "套接字开启监听失败" << endl;
+        LOGE << "套接字开启监听失败";
         return -4;
     }
 
@@ -120,7 +121,7 @@ int WebServer::createEpoll()
     m_epollfd = epoll_create1(EPOLL_CLOEXEC);
     if (m_epollfd < 0)
     {
-        cout << outHead("error") << "创建epoll失败" << endl;
+        LOGE << "创建epoll失败";
         return -1;
     }
     bindEpollFd(m_epollfd); // 新增：把 epoll fd 交给事件层，定时器回调要用
@@ -135,10 +136,10 @@ int WebServer::epollAddListenFd()
     int ret = addWaitFd(m_epollfd, m_listenfd, true, false);
     if (ret != 0)
     {
-        cout << outHead("error") << "添加监控Listen套接字失败" << endl;
+        LOGE << "添加监控Listen套接字失败";
         return -1;
     }
-    cout << outHead("info") << "epoll中添加监听套接字成功" << endl;
+    LOGI << "epoll中添加监听套接字成功";
     return 0;
 }
 // 添加事件处理管道到epoll监控
@@ -148,27 +149,27 @@ int WebServer::epollAddEventPipe()
     int ret = socketpair(PF_UNIX, SOCK_STREAM, IPPROTO_TCP, eventHandlerPipe);
     if (ret != 0)
     {
-        cout << outHead("error") << "创建双向管道失败" << endl;
+        LOGE << "创建双向管道失败";
         return -1;
     }
     // 设置管道两端为非阻塞模式
     ret = setNonBlocking(eventHandlerPipe[0]); // 读端
     if (ret != 0)
     {
-        cout << outHead("error") << "设置pipe[0]非阻塞失败" << endl;
+        LOGE << "设置pipe[0]非阻塞失败";
         return -2;
     }
     ret = setNonBlocking(eventHandlerPipe[1]); // 读端
     if (ret != 0)
     {
-        cout << outHead("error") << "设置pipe[1]非阻塞失败" << endl;
+        LOGE << "设置pipe[1]非阻塞失败";
         return -3;
     }
     // 将管道读端添加到epoll监控（水平触发模式）
     ret = addWaitFd(m_epollfd, eventHandlerPipe[0]);
     if (ret != 0)
     {
-        cout << outHead("error") << "添加监控pipe[0]失败" << endl;
+        LOGE << "添加监控pipe[0]失败";
         return -4;
     }
     return 0;
@@ -188,19 +189,19 @@ int WebServer::addHandleSig(int signo)
         ret = sigaction(SIGINT, &act, nullptr);
         if (ret != 0)
         {
-            cout << outHead("error") << "SIGINT指定信号处理函数失败" << endl;
+            LOGE << "SIGINT指定信号处理函数失败";
             return -1;
         }
         ret = sigaction(SIGTERM, &act, nullptr);
         if (ret != 0)
         {
-            cout << outHead("error") << "SIGTERM指定信号处理函数失败" << endl;
+            LOGE << "SIGTERM指定信号处理函数失败";
             return -1;
         }
         ret = sigaction(SIGALRM, &act, nullptr);
         if (ret != 0)
         {
-            cout << outHead("error") << "SIGALRM指定信号处理函数失败" << endl;
+            LOGE << "SIGALRM指定信号处理函数失败";
             return -1;
         }
         return 0;
@@ -213,7 +214,7 @@ int WebServer::addHandleSig(int signo)
     ret = sigaction(signo, &act, nullptr);
     if (ret != 0)
     {
-        cout << outHead("error") << "指定信号处理函数失败" << endl;
+        LOGE << "指定信号处理函数失败";
         return -1;
     }
 
@@ -235,7 +236,7 @@ void WebServer::setSigHandler(int signo)
     int ret = send(eventHandlerPipe[1], &msg, 1, 0);
     if (ret < 0)
     {
-        cout << outHead("error") << "信号处理失败" << endl;
+        LOGE << "信号处理失败";
     }
     errno = saveErrno; // 恢复原始errno
 }
@@ -253,7 +254,7 @@ int WebServer::waitEpoll()
         // 处理epoll_wait错误
         if (resNum < 0 & errno != EINTR)
         {
-            cout << outHead("error") << "epoll_wait执行错误" << endl;
+            LOGE << "epoll_wait执行错误";
             return -1;
         }
         string eventType; // 事件类型描述
@@ -265,30 +266,30 @@ int WebServer::waitEpoll()
             // 1：监听套接字事件（新连接）
             if (resfd == m_listenfd)
             {
-                cout << outHead("info") << "有新的连接请求" << endl;
+                LOGI << "有新的连接请求";
                 event = new AcceptConn(m_listenfd, m_epollfd); // 创建接受连接事件
                 eventType = "新连接事件";
             } // 2：管道事件（信号触发）
             else if ((resfd == eventHandlerPipe[0]) && (resEvents[i].events & EPOLLIN))
             {
-                // 管道可读
+                event = new HandleSig(m_epollfd, eventHandlerPipe[0], timerList);
                 eventType = "新信号事件";
             } // 3：可读事件（客户端数据不确定）
             else if (resEvents[i].events & EPOLLIN)
             {
-                event = new HandleRecv(resEvents[i].data.fd, m_epollfd); // 创建读事件
+                event = new HandleRecv(resEvents[i].data.fd, m_epollfd);
                 eventType = "新可读事件";
             } // 4：可写事件（套接字可发送数据）
             else if (resEvents[i].events & EPOLLOUT)
             {
-                event = new HandleSend(resEvents[i].data.fd, m_epollfd); // 创建写事件
+                event = new HandleSend(resEvents[i].data.fd, m_epollfd);
                 eventType = "新可写事件";
             }
             // 将有效事件加入线程池队列
             if (event != nullptr)
             {
-                threadPool->appendEvent(event, eventType); // 由线程池异步处理
-                event = nullptr;                           // 重置指针
+                threadPool->appendEvent(event, eventType);
+                event = nullptr;
             }
         }
     }
@@ -309,16 +310,17 @@ int WebServer::createThreadPool(int threadNum)
     }
     if (threadPool == nullptr)
     {
-        cout << outHead("error") << "线程池创建失败" << endl;
+        LOGE << "线程池创建失败";
         return -1;
     }
     return 0;
 }
 // 初始化定时器、用户库、上传目录
-int WebServer::initModules(int idleTimeoutSec){
-    timerList = new TimerList(); // 创建定时器列表
+int WebServer::initModules(int idleTimeoutSec)
+{
+    timerList = new TimerList();              // 创建定时器列表
     bindTimerList(timerList, idleTimeoutSec); // 绑定定时器列表和超时时间
-    cout << outHead("info") << "空闲连接超时设置为 " << idleTimeoutSec << " 秒" << endl;
+    LOGI << "空闲连接超时设置为 " << idleTimeoutSec << " 秒";
     // 初始化用户认证模块
     UserAuth::instance().init("db/users.db");
     UploadManager::instance().init("filedir/.upload");
