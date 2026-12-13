@@ -1,12 +1,28 @@
 #include "user_auth.h"
 
-#include <fstream>
-#include <sstream>
-#include <cstdio>
+#include <sqlite3.h>
+
 #include <cctype>
+#include <string>
 
 #include "../log/log.h"
 #include "../utils/hash.h"
+
+namespace
+{
+
+    // 表结构：username 上建 UNIQUE，重名靠约束报 SQLITE_CONSTRAINT，
+    // 不用"先 SELECT 再 INSERT"那种两步做法（两步之间会有竞态窗口）
+    const char *kSchema =
+        "CREATE TABLE IF NOT EXISTS user ("
+        "  id         INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  username   TEXT    NOT NULL UNIQUE,"
+        "  salt       TEXT    NOT NULL,"
+        "  passwd     TEXT    NOT NULL,"
+        "  created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))"
+        ");";
+
+} // namespace
 
 UserAuth &UserAuth::instance()
 {
@@ -14,15 +30,48 @@ UserAuth &UserAuth::instance()
     return inst;
 }
 
+UserAuth::UserAuth() : m_db(nullptr)
+{
+}
 
+UserAuth::~UserAuth()
+{
+    close();
+}
 
-UserAuth::UserAuth() {}
+void UserAuth::close()
+{
+    std::lock_guard<std::mutex> lk(m_mutex);
+    if (m_db != nullptr)
+    {
+        sqlite3_close(m_db);
+        m_db = nullptr;
+    }
+}
 
-bool UserAuth::validUserName(const string &user)
+bool UserAuth::exec(const char *sql)
+{
+    char *errMsg = nullptr;
+    if (sqlite3_exec(m_db, sql, nullptr, nullptr, &errMsg) != SQLITE_OK)
+    {
+        LOGE << "SQLite 执行失败：" << sql << " → "
+             << (errMsg != nullptr ? errMsg : "未知错误");
+        if (errMsg != nullptr)
+        {
+            sqlite3_free(errMsg);
+        }
+        return false;
+    }
+    return true;
+}
+
+bool UserAuth::validUserName(const std::string &user)
 {
     if (user.size() < 3 || user.size() > 32)
+    {
         return false;
-    for (size_t i = 0; i < user.size(); i++)
+    }
+    for (size_t i = 0; i < user.size(); ++i)
     {
         char c = user[i];
         if (!std::isalnum((unsigned char)c) && c != '_')
@@ -33,85 +82,77 @@ bool UserAuth::validUserName(const string &user)
     return true;
 }
 
-bool UserAuth::validPassword(const string &password)
+bool UserAuth::validPassword(const std::string &password)
 {
-    return password.size()>=6 && password.size()<=64;
+    return password.size() >= 6 && password.size() <= 64;
 }
 
-bool UserAuth::init(const string &storePath)
+bool UserAuth::init(const std::string &storePath)
 {
     std::lock_guard<std::mutex> lk(m_mutex);
-    m_storePath = storePath;
-    if(!loadLocked()){
-        // 首次启动时文件还不存在，属于正常情况，直接建空存储
-        m_users.clear();
-        return saveLocked();
-    }
-    LOGI << "用户存储 " << m_storePath << " 已加载，共 " << m_users.size() << " 个账号";
-    // 加载成功必须返回 true：原来写成 false，以后谁按返回值判断初始化是否成功都会误判
-    return true;
-}
 
-bool UserAuth::loadLocked()
-{
-    std::ifstream ifs(m_storePath.c_str());
-    if(!ifs.is_open()){
-        return false;
-    }
-    m_users.clear();
-    string line;
-    while(getline(ifs,line)){
-        if(!line.empty() &&line[line.size()-1]=='\r'){
-            line.pop_back();
-        }
-        // 按本地参考版：跳过 # 开头的注释行。
-        // 存储文件第一行是 "# 用户名\t盐\t口令散列"，不跳过会被当成一条账号解析出来
-        if(line.empty() || line[0] == '#'){
-            continue;
-        }
-
-        istringstream iss(line);
-        string user,salt,hash;
-        if (!std::getline(iss, user, '\t') ||
-            !std::getline(iss, salt, '\t') ||
-            !std::getline(iss, hash, '\t'))
-        {
-            continue;
-        }
-        if(user.empty() || salt.empty() || hash.empty()){
-            continue;
-        }
-        Record rec;
-        rec.salt = salt;
-        rec.hash = hash;
-        m_users[user] = rec;
-    }
-    return true;
-}
-
-bool UserAuth::saveLocked()
-{
-    // 先写临时文件再改名，避免写到一半进程被杀导致存储损坏
-    string tmpPath = m_storePath + ".tmp";
-    ofstream ofs(tmpPath.c_str(), ios::out | ios::trunc);
-    if(!ofs.is_open()){
-        LOGE << "用户存储写入失败，无法打开 " << tmpPath;
-        return false;
-    }
-    ofs << "# 用户名\t盐\t口令散列\n";
-    for (auto it = m_users.begin(); it != m_users.end(); ++it)
+    // 允许重复 init：先关掉旧句柄，避免句柄泄漏
+    if (m_db != nullptr)
     {
-        ofs << it->first << '\t' << it->second.salt << '\t' << it->second.hash << '\n';
+        sqlite3_close(m_db);
+        m_db = nullptr;
     }
-    ofs.close();
-    if(rename(tmpPath.c_str(), m_storePath.c_str()) != 0){
-        LOGE << "用户存储写入失败，改名未成功：" << m_storePath;
-        remove(tmpPath.c_str());
+
+    m_storePath = storePath;
+
+    int rc = sqlite3_open_v2(storePath.c_str(), &m_db,
+                             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                             nullptr);
+    if (rc != SQLITE_OK)
+    {
+        LOGE << "用户存储打开失败：" << storePath << " → "
+             << (m_db != nullptr ? sqlite3_errmsg(m_db) : "无法创建句柄");
+        if (m_db != nullptr)
+        {
+            sqlite3_close(m_db);
+            m_db = nullptr;
+        }
         return false;
     }
+
+    // WAL：读写不互斥，多个进程可以同时读
+    // synchronous=NORMAL：WAL 下掉电最多丢最后一个事务，比 FULL 快一个量级
+    // busy_timeout：撞锁时等 3 秒再报错，而不是立刻 SQLITE_BUSY
+    if (!exec("PRAGMA journal_mode=WAL"))
+    {
+        return false;
+    }
+    if (!exec("PRAGMA synchronous=NORMAL"))
+    {
+        return false;
+    }
+    if (!exec("PRAGMA busy_timeout=3000"))
+    {
+        return false;
+    }
+    if (!exec(kSchema))
+    {
+        return false;
+    }
+
+    // 账号总数只用来打一行日志，失败不影响使用
+    int total = 0;
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(m_db, "SELECT COUNT(*) FROM user", -1, &st, nullptr) == SQLITE_OK)
+    {
+        if (sqlite3_step(st) == SQLITE_ROW)
+        {
+            total = sqlite3_column_int(st, 0);
+        }
+        sqlite3_finalize(st);
+    }
+
+    LOGI << "用户存储 " << m_storePath << " 已就绪（SQLite " << sqlite3_libversion()
+         << "），共 " << total << " 个账号";
     return true;
 }
-bool UserAuth::registerUser(const string &user, const string &password, string &err)
+
+bool UserAuth::registerUser(const std::string &user, const std::string &password, std::string &err)
 {
     if (!validUserName(user))
     {
@@ -123,44 +164,120 @@ bool UserAuth::registerUser(const string &user, const string &password, string &
         err = "密码长度需为 6~64 位";
         return false;
     }
+
     std::lock_guard<std::mutex> lk(m_mutex);
-    if(m_users.find(user) != m_users.end()){
-        err = "用户名已存在";
+    if (m_db == nullptr)
+    {
+        err = "用户存储未初始化";
         return false;
     }
-    Record rec;
-    rec.salt = randomHex(8);
-    rec.hash = simpleHash(rec.salt, password);
-    m_users[user] = rec;
-    if(!saveLocked()){
-        m_users.erase(user); // 落盘失败要回滚内存，保持两边一致
-        err= "用户存储写入失败";
+
+    const std::string salt = randomHex(8);
+    const std::string hash = simpleHash(salt, password);
+
+    // IMMEDIATE：开始时就拿写锁，避免升级锁时才发现冲突
+    if (!exec("BEGIN IMMEDIATE"))
+    {
+        err = "用户存储写入失败";
         return false;
     }
+
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+                           "INSERT INTO user(username, salt, passwd) VALUES(?, ?, ?)",
+                           -1, &st, nullptr) != SQLITE_OK)
+    {
+        LOGE << "注册语句准备失败：" << sqlite3_errmsg(m_db);
+        exec("ROLLBACK");
+        err = "用户存储写入失败";
+        return false;
+    }
+
+    // SQLITE_TRANSIENT：让 sqlite 把字符串复制一份，不然 bind 完临时串就没了
+    sqlite3_bind_text(st, 1, user.c_str(), (int)user.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, salt.c_str(), (int)salt.size(), SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, hash.c_str(), (int)hash.size(), SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+
+    if (rc == SQLITE_CONSTRAINT)
+    {
+        exec("ROLLBACK");
+        err = "用户名已被占用";
+        return false;
+    }
+    if (rc != SQLITE_DONE)
+    {
+        LOGE << "注册写入失败：" << sqlite3_errmsg(m_db);
+        exec("ROLLBACK");
+        err = "用户存储写入失败";
+        return false;
+    }
+
+    if (!exec("COMMIT"))
+    {
+        err = "用户存储写入失败";
+        return false;
+    }
+
     LOGI << "新用户注册成功：" << user;
     return true;
 }
 
-bool UserAuth::checkUser(const string &user, const string &password, string &err)
+bool UserAuth::checkUser(const std::string &user, const std::string &password, std::string &err)
 {
     if (user.empty() || password.empty())
     {
         err = "用户名或密码为空";
         return false;
     }
+
     std::lock_guard<std::mutex> lk(m_mutex);
-    auto it = m_users.find(user);
-    if (it == m_users.end())
+    if (m_db == nullptr)
     {
+        err = "用户存储未初始化";
+        return false;
+    }
+
+    sqlite3_stmt *st = nullptr;
+    if (sqlite3_prepare_v2(m_db,
+                           "SELECT salt, passwd FROM user WHERE username = ?",
+                           -1, &st, nullptr) != SQLITE_OK)
+    {
+        LOGE << "登录查询准备失败：" << sqlite3_errmsg(m_db);
+        err = "用户名或密码不正确";
+        return false;
+    }
+
+    sqlite3_bind_text(st, 1, user.c_str(), (int)user.size(), SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(st);
+    if (rc != SQLITE_ROW)
+    {
+        sqlite3_finalize(st);
         // 用户不存在与口令错误返回同样提示，避免被用来枚举账号
         err = "用户名或密码不正确";
         return false;
     }
-    if (simpleHash(it->second.salt, password) != it->second.hash)
+
+    const unsigned char *saltText = sqlite3_column_text(st, 0);
+    const unsigned char *passText = sqlite3_column_text(st, 1);
+    std::string salt = (saltText != nullptr) ? (const char *)saltText : "";
+    std::string stored = (passText != nullptr) ? (const char *)passText : "";
+    sqlite3_finalize(st);
+
+    if (salt.empty() || stored.empty())
     {
         err = "用户名或密码不正确";
         return false;
     }
+    if (simpleHash(salt, password) != stored)
+    {
+        err = "用户名或密码不正确";
+        return false;
+    }
+
     LOGI << "用户登录成功：" << user;
     return true;
 }

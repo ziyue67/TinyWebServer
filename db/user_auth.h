@@ -9,8 +9,9 @@
 #ifndef USER_AUTH_H
 #define USER_AUTH_H
 using namespace std;
+
 #include <string>
-#include <map>
+struct sqlite3; // 前置声明，头文件不把 sqlite3.h 泄给上层
 #include <mutex>
 
 class UserAuth
@@ -20,29 +21,26 @@ public:
     bool init(const string &storePath = "db/users.db");
     bool registerUser(const string &user, const string &password, string &err);
     bool checkUser(const string &user, const string &password, string &err);
+    // 进程退出前可主动关闭，析构里也会关一次
+    void close();
 
 private:
     UserAuth();
     UserAuth(const UserAuth &) = delete;
     UserAuth &operator=(const UserAuth &) = delete;
 
-    struct Record{
-        string salt;
-        string hash;
-    };
+
     // 账号规则：3~32 位，只允许字母数字下划线；口令 6~64 位
 
     static bool validUserName(const string &user);
     static bool validPassword(const string &password);
 
-    bool loadLocked();
-    bool saveLocked();
+    // 执行一条无参 SQL，失败时打日志
+    bool exec(const char *sql);
 
-    map<string, Record>
-        m_users; // 内存镜像
-    string  m_storePath;
-    std::mutex m_mutex;
-
+    sqlite3 *m_db;
+    std::string m_storePath;
+    std::mutex m_mutex; // 进程内串行化；跨进程靠 sqlite 的文件锁 + busy_timeout
 };
 
 #endif // USER_AUTH_H
