@@ -42,7 +42,7 @@ public:
     T &operator[](int fd)
     {
         std::lock_guard<std::mutex> lk(m_mtx);
-        return m_map[fd];
+        return m_map[fd]; // operator[] 在键不存在时会插入一个默认构造的 T 对象
     }
 
     // 删除某个 fd 的状态对象
@@ -56,26 +56,26 @@ public:
     bool contains(int fd) const
     {
         std::lock_guard<std::mutex> lk(m_mtx);
-        return m_map.find(fd) != m_map.end();
+        return m_map.find(fd) != m_map.end(); // 查找不到返回 end()，否则返回迭代器
     }
 
     // 拍一份 fd 快照，供遍历使用（不要在持锁时回调别的加锁逻辑）
-    std::vector<int> fdList() const
+    vector<int> fdList() const
     {
-        std::lock_guard<std::mutex> lk(m_mtx);
-        std::vector<int> res;
-        res.reserve(m_map.size());
+        std::lock_guard<std::mutex> lk(m_mtx); // 保护 m_map 遍历
+        vector<int> res; // 预分配空间，避免多次扩容
+        res.reserve(m_map.size()); // 预分配空间，避免多次扩容
         for (typename std::unordered_map<int, T>::const_iterator it = m_map.begin();
-             it != m_map.end(); ++it)
+             it != m_map.end(); ++it) // 遍历哈希表
         {
-            res.push_back(it->first);
+            res.push_back(it->first); // 保存 fd
         }
-        return res;
+        return res; // 返回 fd 快照
     }
 
 private:
-    std::unordered_map<int, T> m_map;
-    mutable std::mutex m_mtx;
+    unordered_map<int, T> m_map; // fd -> 状态对象
+    mutable std::mutex m_mtx;       // 保护 m_map 的互斥量，mutable 允许 const 成员函数也能加锁
 };
 
 // 定义基类：事件处理基类
@@ -188,13 +188,13 @@ public:
 
     // 构建HTTP状态行
     // 参数：HTTP协议版本；状态码；状态描述
-    std::string getStatusLine(const std::string &httpVersion,
-                              const std::string &statusCode,
-                              const std::string &statusDes);
+    string getStatusLine(const string &httpVersion,
+                              const string &statusCode,
+                              const string &statusDes);
 
     // 构建文件列表HTML页面
     // 参数：输出参数，存储生成的HTML
-    void getFileLIstPage(std::string &fileListHtml);
+    void getFileLIstPage(string &fileListHtml);
 
     // 获取目录中的文件列表
     // 参数：目录路径；输出参数，存储文件列表
@@ -203,7 +203,7 @@ public:
      *@param dirName 目录路径
      *@param resVec 输出参数，存储文件列表
      */
-    void getFileVec(const std::string dirName, std::vector<std::string> &resVec);
+    void getFileVec(const string dirName, vector<string> &resVec);
 
     /**
      * @brief 构造HTTP消息头
@@ -213,10 +213,10 @@ public:
      * @param contentRange 完整的 Content-Range 头值，如 "bytes 0-99/1000"（可选）
      * @param 格式化之后的消息头字符串
      */
-    std::string getMessHeader(const std::string contentLength,
-                              const std::string contentType,
-                              const std::string redirectLoction = "",
-                              const std::string contentRange = "");
+    string getMessHeader(const string contentLength,
+                              const string contentType,
+                              const string redirectLoction = "",
+                              const string contentRange = "");
 
 private:
     int m_clientFd; // 客户端套接字文件描述符

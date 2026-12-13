@@ -131,7 +131,7 @@ public:
     FILEMSGBODYSTATUS fileMsgStatus; // 文件消息体处理状态
 
     // 表单与登录相关（application/x-www-form-urlencoded）
-
+    // 注意：这里不能用 static，因为多个线程会共享同一个对象
     unordered_map<string, string> formFields; // 解析后的表单字段
     string sessionToken;                      // Cookie 里的 sessionid
     string authUser;                          // 认证涉及的用户名
@@ -145,20 +145,20 @@ public:
 
 public:
     // 状态行字段
-    std::string responseHttpVersion = "HTTP/1.1"; // HTTP协议版本
-    std::string responseStatusCode;               // 响应状态码（比如：404等）
-    std::string responseStatusDes;                // 状态描述（比如：OK，Not Found等）
+    string responseHttpVersion = "HTTP/1.1"; // HTTP协议版本
+    string responseStatusCode;               // 响应状态码（比如：404等）
+    string responseStatusDes;                // 状态描述（比如：OK，Not Found等）
 
     // 响应内容相关
-    MSGBODYTYPE bodyType;
-    std::string bodyFileName;
+    MSGBODYTYPE bodyType; // 消息体类型（文件、HTML、空）
+    string bodyFileName; // 响应消息体对应的文件名（如果是文件类型）
 
     // 消息体（状态行+头部）
-    std::string beforeBodyMsg;
-    int beforeBodyMsgLen;
+    string beforeBodyMsg; // 响应消息体之前的部分
+    int beforeBodyMsgLen; // 响应消息体之前的部分长度（状态行+头部）
 
     // HTML响应相关
-    std::string msgBody;      // HTML内容字符串
+    string msgBody;      // HTML内容字符串
     unsigned long msgBodyLen; // HTML内容长度
 
     // 文件响应相关
@@ -170,19 +170,19 @@ public:
     // 认证与响应头扩展
     bool authRequest = false; // 是否是一次登录/注册的提交（区分 GET 页面与 POST 提交）
     bool authOk = false;      // 提交是否成功
-    std::string authUser;     // 提交对应的用户名
-    std::string authMsg;      // 失败提示
-    std::string setCookie;    // 需要下发的 Set-Cookie 值
-    std::string sessionToken; // 本次请求携带的 sessionid（用于注销与显示登录态）
-    std::string contentType;  // 由文件扩展名推导出的 Content-Type
+    string authUser;     // 提交对应的用户名
+    string authMsg;      // 失败提示
+    string setCookie;    // 需要下发的 Set-Cookie 值
+    string sessionToken; // 本次请求携带的 sessionid（用于注销与显示登录态）
+    string contentType;  // 由文件扩展名推导出的 Content-Type
 
     // 断点下载（Range）相关
-    std::string rangeHeader;  // 客户端请求头里的 Range 原值，如 "bytes=1000-1999"
+    string rangeHeader;  // 客户端请求头里的 Range 原值，如 "bytes=1000-1999"
     long long sendOffset = 0; // 本次实际发送的起始偏移
     long long sendCount = 0;  // 本次实际发送的字节数
 
     // 原始查询串（bodyFileName 已去掉 ? 之后的部分，这里保留给 /upload/status 用）
-    std::string rawQuery;
+    string rawQuery;
 };
 
 #endif
