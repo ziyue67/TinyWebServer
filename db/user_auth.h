@@ -18,6 +18,7 @@ class UserAuth
 {
 public:
     static UserAuth &instance();
+    // 初始化用户存储，默认路径为 "db/users.db"
     bool init(const string &storePath = "db/users.db");
     bool registerUser(const string &user, const string &password, string &err);
     bool checkUser(const string &user, const string &password, string &err);
@@ -26,6 +27,7 @@ public:
 
 private:
     UserAuth();
+    ~UserAuth();
     UserAuth(const UserAuth &) = delete;
     UserAuth &operator=(const UserAuth &) = delete;
 
@@ -36,10 +38,10 @@ private:
     static bool validPassword(const string &password);
 
     // 执行一条无参 SQL，失败时打日志
-    bool exec(const char *sql);
+    bool exec(const char *sql);  
 
-    sqlite3 *m_db;
-    std::string m_storePath;
+    sqlite3 *m_db;    // sqlite3 数据库句柄
+    std::string m_storePath; // sqlite3 数据库文件路径
     std::mutex m_mutex; // 进程内串行化；跨进程靠 sqlite 的文件锁 + busy_timeout
 };
 
