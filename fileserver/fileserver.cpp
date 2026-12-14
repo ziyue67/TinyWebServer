@@ -146,7 +146,7 @@ int WebServer::epollAddListenFd()
 int WebServer::epollAddEventPipe()
 {
     // 创建全双工管道（统一事件源）
-    int ret = socketpair(PF_UNIX, SOCK_STREAM, IPPROTO_TCP, eventHandlerPipe);
+    int ret = socketpair(PF_UNIX, SOCK_STREAM, 0, eventHandlerPipe);
     if (ret != 0)
     {
         LOGE << "创建双向管道失败";
@@ -234,9 +234,11 @@ void WebServer::setSigHandler(int signo)
     // 通过管道发送信号值
     char msg = signo;
     int ret = send(eventHandlerPipe[1], &msg, 1, 0);
-    if (ret < 0)
+    (void)ret; // 不能在这里打日志：LOGE 走 localtime_r/锁/堆分配，不是异步信号安全的
+    // alarm() 是一次性的，处理函数里必须自己续期，否则定时器只跑一次
+    if (signo == SIGALRM)
     {
-        LOGE << "信号处理失败";
+        alarm(1);
     }
     errno = saveErrno; // 恢复原始errno
 }

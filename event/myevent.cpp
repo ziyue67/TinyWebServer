@@ -653,8 +653,8 @@ void HandleRecv::process()
                 responseStatus[m_clientFd].rawQuery = queryPart(requestStatus[m_clientFd].rquestResourse); // 保留原始查询串，/upload/status 要从里面取 hash
 
                 // 添加写事件监听
-                modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                 requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                 LOGI << "客户端 " << m_clientFd << " 发送 GET 请求，已将请求资源构成 Response 写事件等待发送数据";
                 break;
             }
@@ -672,8 +672,8 @@ void HandleRecv::process()
                     {
                         if (processResumableUpload(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理分片上传成功，返回 true 表示已生成响应
                         {
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                         }
                         else
                         {
@@ -688,8 +688,8 @@ void HandleRecv::process()
                         if (handleFormSubmit(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理表单提交成功，返回 true 表示已生成响应
                         {
                             // 认证结果已经算好，交给 HandleSend 统一回包
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             LOGI << "客户端 " << m_clientFd << " 的表单提交处理完成，等待回包";
                         }
                         else
@@ -731,8 +731,8 @@ void HandleRecv::process()
                                     // 边界错误，返回重定向响应
                                     // 如果和边界不同，表示出错，直接返回重定向报文，重新请求文件列表
                                     responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置响应体为重定向页面
-                                    modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置可读事件和可写事件，用于发送重定向回复报文
                                     requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                                    modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置可读事件和可写事件，用于发送重定向回复报文
                                     LOGE << "客户端 " << m_clientFd << " 的 POST 请求体中没有找到文件头开始边界，添加重定向 Response 写事件，使客户端重定向到文件列表";
                                     break;
                                 }
@@ -856,8 +856,8 @@ void HandleRecv::process()
                             // 设置响应消息的资源路径，在 HandleSend 中根据请求资源构建整个响应消息并发送
                             responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置响应体为重定向页面，表示文件上传完成后重定向到文件列表页面
                             // 完成后重置可读事件和可写事件，用于发送重定向回复报文
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             LOGI << "客户端 " << m_clientFd << " 的 POST 请求体处理完成，添加 Response 写事件，发送重定向报文刷新文件列表" << endl;
                             break;
                         }
@@ -866,8 +866,8 @@ void HandleRecv::process()
                     {
                         // 非文件POST请求
                         responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置响应体为重定向页面，表示文件上传完成后重定向到文件列表页面
-                        modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                         requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                        modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                         LOGE << "客户端 " << m_clientFd << " 的 POST 请求中接收到不能处理的数据，添加 Response 写事件，返回重定向到文件列表的报文";
                         break;
                     }
@@ -1570,7 +1570,7 @@ void HandleSend::getFileLIstPage(string &fileListHtml)
     }
 
     // 将文件列表注释后的语句加入后面
-    while (getline(fileListStream, tempLine))  // 继续读取模板文件的剩余部分
+    while (getline(fileListStream, tempLine)) // 继续读取模板文件的剩余部分
     {
         fileListHtml += tempLine + "\n"; // 复制模板文件剩余部分到输出参数
     }
@@ -1612,14 +1612,14 @@ void HandleSend::getFileVec(const string dirName, vector<string> &resVec)
         {
             break;
         }
-        string name = stdinfo->d_name; // 获取文件名
+        string name = stdinfo->d_name;   // 获取文件名
         if (name == "." || name == "..") // 如果是当前目录或上级目录，跳过
         {
             continue;
         }
         // 目录不列入文件列表，否则断点暂存目录 filedir/.upload 会混进来，
         // 用户点它就是一个 404/越界，看着像 bug
-        struct stat st; // 定义文件状态结构体
+        struct stat st;                                                            // 定义文件状态结构体
         if (stat((dirName + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) // 如果是目录，跳过
         {
             continue;
@@ -1641,14 +1641,14 @@ string HandleSend::getMessHeader(const string contentLength, const string conten
 {
     string headerOpt;
     // 添加消息体长度字段
-    if (contentLength != "")  // 如果消息体长度不为空
+    if (contentLength != "") // 如果消息体长度不为空
     {
         headerOpt += "Content-Length: " + contentLength + "\r\n"; // 添加 Content-Length 头部，指定消息体长度
     }
     // 添加消息体类型字段
-    if (contentType != "")  // 如果消息体类型不为空
+    if (contentType != "") // 如果消息体类型不为空
     {
-        if (contentType == "html") // 如果是网页    
+        if (contentType == "html") // 如果是网页
         {
             headerOpt += "Content-Type: text/html;charset=UTF-8\r\n"; // 发送网页时指定的类型
         }
@@ -1671,10 +1671,10 @@ string HandleSend::getMessHeader(const string contentLength, const string conten
     // 调用方传进来的就是完整的头值，形如 "bytes 0-99/1000"。
     // 早期这里拼的是 "Content-Range: 0-" + 末字节位置，缺 "bytes " 前缀和 "/总长"，
     // 是非法格式；正确的 206 响应头在下载分支里单独拼，这个参数只在确实需要时用。
-    if (contentRange != "")   // 如果内容范围不为空
+    if (contentRange != "") // 如果内容范围不为空
     {
         headerOpt += "Content-Range: " + contentRange + "\r\n"; // 添加 Content-Range 头部，指定内容范围
     }
     headerOpt += "Connection: keep-alive\r\n"; // 添加连接保持活跃的头部
-    return headerOpt; // 返回构建好的消息头字符串
+    return headerOpt;                          // 返回构建好的消息头字符串
 }

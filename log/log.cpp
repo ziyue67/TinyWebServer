@@ -127,15 +127,19 @@ bool alreadyHasPrefix(const string &msg)
 // ---------------------------------------------------------------------------
 // 标准流接管缓冲区：一份数据同时写到控制台和日志队列
 // ---------------------------------------------------------------------------
+// 每线程攒自己的一份整行缓冲：cout 的多个 << 会被拼成一整行再落盘
+static thread_local string t_line;
+// 本线程是否正在向外分发（分发会回写标准流，必须短路防无限递归）
+static thread_local bool t_inDispatch = false;
+
 class LogStreamBuf : public streambuf
 {
 public:
     explicit LogStreamBuf(streambuf *sink, size_t bufsize = 4096)
-        : m_sink(sink)
+        : m_sink(sink), m_cap(bufsize)
     {
-        m_buffer.resize(bufsize);
-        setp(&m_buffer[0], &m_buffer[0] + m_buffer.size());
     }
+
     // 把缓冲区里残留的数据对外刷一次（detach / 进程退出时会用到）
     void flushPending()
     {
@@ -143,43 +147,76 @@ public:
     }
 
 protected:
+    // 按行落盘，不再用共享的 pptr/pbump。
+    // 否则 cout << a << b << c 会被拆成多次 xsputn，多线程下字符互相插进对方半行，
+    // 且共享 pptr 可能被推到 pbase 之前，表现为 ASan heap-buffer-overflow。
+    streamsize xsputn(const char *s, streamsize n) override
+    {
+        for (streamsize i = 0; i < n; ++i)
+        {
+            t_line.push_back(s[i]);
+            if (s[i] == '\n')
+            {
+                emitLine();
+            }
+            else if (t_line.size() >= m_cap)
+            {
+                emitLine(); // 超长无换行的单行先切一刀，防内存无限增长
+            }
+        }
+        return n;
+    }
+
     int_type overflow(int_type ch) override
     {
-        if (ch != traits_type::eof())
+        if (ch == traits_type::eof())
         {
-            if (pptr() == epptr())
-            {
-                sync();
-            }
-            *pptr() = static_cast<char>(ch);
-            pbump(1);
+            return traits_type::not_eof(ch);
         }
-        return ch;
+        char one = static_cast<char>(ch);
+        return xsputn(&one, 1) == 1 ? ch : traits_type::eof();
     }
+
     int sync() override
     {
-        ptrdiff_t n = pptr() - pbase();
-        if (n > 0)
+        // 本线程还有没换行的残留，先吐出去（std::flush / 进程退出走到这里）
+        if (!t_line.empty())
         {
-            string text(pbase(), static_cast<size_t>(n));
-            // 1：原样写到原来的标准流（控制台）
-            if (m_sink != nullptr)
-            {
-                m_sink->sputn(text.data(), n);
-                m_sink->pubsync();
-            }
-
-            // 2：同一份内容进日志系统
-            Log::instance().write(sniffLevel(text), text.c_str());
-
-            pbump(static_cast<int>(-n));
+            emitLine();
         }
         return 0;
     }
 
 private:
-    vector<char> m_buffer;
-    streambuf *m_sink; // 原来的控制台缓冲区
+    void emitLine()
+    {
+        // 递归锁：分发路径可能再次写标准流（cout 与 cerr 共用本缓冲区，cerr 还是 unitbuf）
+        std::lock_guard<std::recursive_mutex> lk(m_mtx);
+        if (t_line.empty())
+        {
+            return;
+        }
+        if (t_inDispatch)
+        {
+            t_line.clear(); // 本线程正在分发，丢掉这段，防无限递归与重复落盘
+            return;
+        }
+
+        t_inDispatch = true;
+        if (m_sink != nullptr)
+        {
+            m_sink->sputn(t_line.data(), static_cast<streamsize>(t_line.size()));
+            m_sink->pubsync();
+        }
+        Log::instance().write(sniffLevel(t_line), t_line.c_str());
+        t_inDispatch = false;
+
+        t_line.clear();
+    }
+
+    streambuf *m_sink;              // 原来的控制台缓冲区
+    std::recursive_mutex m_mtx;     // 串行化整行输出
+    size_t m_cap;                   // 单行字节上限
 };
 
 // ---------------------------------------------------------------------------
@@ -204,7 +241,7 @@ Log::~Log()
     detachFromStdStreams();
     shutdown();
 }
-LogLevel logLevelFromString(const std::string &text)
+LogLevel logLevelFromString(const string &text)
 {
     if (text == "debug" || text == "DEBU")
     {
@@ -224,7 +261,7 @@ LogLevel logLevelFromString(const std::string &text)
     }
     return LV_INFO;
 }
-bool Log::init(const std::string &basePath, LogLevel level, bool async,
+bool Log::init(const string &basePath, LogLevel level, bool async,
                size_t queueSize, long maxLines)
 {
     std::lock_guard<std::mutex> lk(m_mutex);
@@ -246,7 +283,7 @@ bool Log::init(const std::string &basePath, LogLevel level, bool async,
             m_thread.join();
         }
         m_running = false;
-        m_queue.reset(new BlockQueue<std::string>(queueSize));
+        m_queue.reset(new BlockQueue<string>(queueSize));
     }
 
     if (!openFileLocked(true))
@@ -326,7 +363,7 @@ bool Log::rotateIfNeededLocked(){   // 调用前需持有 m_mutex
     return true;
 }
 
-void Log::writeToFileLocked(const std::string &msg){
+void Log::writeToFileLocked(const string &msg){
     if(m_fp ==nullptr){
         return;
     }
@@ -341,12 +378,13 @@ void Log::writeToFileLocked(const std::string &msg){
     }
 }
 
-void Log::write(LogLevel level, const std::string &msg){
+void Log::write(LogLevel level, const string &msg){
     if(level <m_level ||msg.empty()){
         return;
     }
     // 统一加前缀：时间戳 + 级别。从 cout 抓来的文本自带 outHead 前缀，不重复加
-    std::string line = msg;
+    
+    string line = msg;
     if(!alreadyHasPrefix(line)){
         line = linePrefix(level) + line;
     }
@@ -403,11 +441,11 @@ void Log::attachToStdStreams(){
         return; // 已经接管过了
     }
     // 先记录原来的缓冲区，再接管
-    m_oldCout = std::cout.rdbuf();
-    m_oldCerr = std::cerr.rdbuf();
+    m_oldCout = cout.rdbuf();
+    m_oldCerr = cerr.rdbuf();
     m_teeBuf = new LogStreamBuf(m_oldCout);
-    std::cout.rdbuf(m_teeBuf);
-    std::cerr.rdbuf(m_teeBuf);
+    cout.rdbuf(m_teeBuf);
+    cerr.rdbuf(m_teeBuf);
 }
 
 void Log::detachFromStdStreams(){
@@ -419,8 +457,8 @@ void Log::detachFromStdStreams(){
     }
     // 把缓冲区残留数据刷出去，再还原标准流
     m_teeBuf->flushPending();
-    std::cout.rdbuf(m_oldCout);
-    std::cerr.rdbuf(m_oldCerr);
+    cout.rdbuf(m_oldCout);
+    cerr.rdbuf(m_oldCerr);
     delete m_teeBuf;
     m_teeBuf = nullptr;
 }

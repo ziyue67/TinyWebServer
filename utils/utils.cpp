@@ -1,4 +1,7 @@
 ﻿#include "utils.h"
+#include <cstring>        // strerror
+#include <cerrno>         // errno
+#include "../log/log.h"  // LOGE
 
 // 生成格式化的日志头部信息
 // 生成带时间戳和类型的日志头部
@@ -9,16 +12,17 @@ string outHead(const string logType)
 	// 获取系统时钟和日历时间
 	auto now = chrono::system_clock::now();
 	time_t tt = chrono::system_clock::to_time_t(now);
-	auto time_tm = localtime(&tt); // 转换为本地时间结构体
+	// 必须用 localtime_r：localtime() 返回的是 libc 内部共享的静态 struct tm，
+	// 线程池多个线程同时打日志会互相覆盖；更糟的是它会改写 __tzname[tm_isdst]，
+	// 并发下会撞上 glibc tzfile.c 的 assert（Fatal glibc error: tzfile.c:746）
+	struct tm tmBuf;
+	auto time_tm = localtime_r(&tt, &tmBuf); // 转换为本地时间结构体
+
 	// 获取微秒级时间精度
 	struct timeval time_usec;
 	gettimeofday(&time_usec, NULL);
 	// 格式化时间字符串（缓冲区初始化清零操作）
-	// char strTime[32] = {0};
-	// sprintf(strTime, sizeof(strTime), "%02d:%02d:%02d.%05ld %d-%02d-%02d",
-	// 		time_tm->tm_hour, time_tm->tm_min, time_tm->tm_sec, (long)time_usec.tv_usec,
-	// 		time_tm->tm_year + 1900, time_tm->tm_mon + 1, time_tm->tm_mday);
-	char strTime[64] = {0};
+	char strTime[32] = {0};
 	snprintf(strTime, sizeof(strTime), "%02d:%02d:%02d.%06ld %d-%02d-%02d",
 			 time_tm->tm_hour, time_tm->tm_min, time_tm->tm_sec, (long)time_usec.tv_usec,
 			 time_tm->tm_year + 1900, time_tm->tm_mon + 1, time_tm->tm_mday);
@@ -42,7 +46,13 @@ string outHead(const string logType)
 
 	return outStr;
 }
-// 向epoll实例中添加要监控的文件描述符
+// 向epoll实例中添加要监听的文件描述符
+/*
+技术要点：
+默认监听的EPOLLIN可读事件；
+通过位操作组合事件标志；
+错误时调用outHead生成标准错误日志
+*/
 int addWaitFd(int epollFd, int newFd, bool edgeTrigger, bool isOneshot)
 {
 	epoll_event event;
@@ -62,7 +72,9 @@ int addWaitFd(int epollFd, int newFd, bool edgeTrigger, bool isOneshot)
 	if (ret != 0)
 	{
 		// System prompt:Adding file descriptor failed,pelease recheck!
-		cout << outHead("error") << "系统提示：添加文件描述符失败，请重新检查！" << endl;
+		int err = errno;
+		LOGE << "系统提示：添加文件描述符失败，请重新检查！" << " [errno=" << err << ": " << strerror(err) << "]"
+		     << endl;
 		return -1;
 	}
 	return 0;
@@ -97,7 +109,9 @@ int modifyWaitFd(int epollFd, int modFd, bool edgeTrigger, bool restOneshot, boo
 	int ret = epoll_ctl(epollFd, EPOLL_CTL_MOD, modFd, &event);
 	if (ret != 0)
 	{
-		cout << outHead("error") << "系统提示：修改文件描述符失败，请重新检查！" << endl;
+		int err = errno;
+		LOGE << "系统提示：修改文件描述符失败，请重新检查！" << " [errno=" << err << ": " << strerror(err) << "]"
+		     << endl;
 		return -1;
 	}
 	return 0;
@@ -108,7 +122,9 @@ int deleteWaitFd(int epllFd, int deleteFd)
 	int ret = epoll_ctl(epllFd, EPOLL_CTL_DEL, deleteFd, nullptr);
 	if (ret != 0)
 	{
-		cout << outHead("error") << "系统提示：删除监听的文件描述符失败，请重新检查！" << endl;
+		int err = errno;
+		LOGE << "系统提示：删除监听的文件描述符失败，请重新检查！" << " [errno=" << err << ": " << strerror(err) << "]"
+		     << endl;
 		return -1;
 	}
 	return 0;
@@ -126,7 +142,9 @@ int setNonBlocking(int fd)
 	int ret = fcntl(fd, F_SETFL, oldFlag | O_NONBLOCK); // 添加非阻塞标志
 	if (ret != 0)
 	{
-		std::cout << outHead("error") << "系统提示：设置非阻塞模式失败，请重新检查！" << std::endl;
+		int err = errno;
+		LOGE << "系统提示：设置非阻塞模式失败，请重新检查！" << " [errno=" << err << ": " << strerror(err) << "]"
+		     << endl;
 		return -1;
 	}
 	return 0;
