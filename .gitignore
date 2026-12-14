@@ -39,3 +39,6 @@ Desktop.ini
 
 # ---- 日志 ----
 *.log
+db/users.db
+db/users.db-shm
+db/users.db-wal

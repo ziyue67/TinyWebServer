@@ -665,6 +665,25 @@ void HandleRecv::process()
                 string::size_type beginSize = requestStatus[m_clientFd].recvMsg.size(); // 记录当前请求体的大小，用于后续计算已接收的字节数
 
                 // 文件上传处理逻辑
+                // 表单提交（登录 / 注册）：必须是 multipart 分支的「兄弟」，
+                // 早先把它嵌在 multipart 的 if 里，urlencoded 的 POST 连入口都进不去，
+                // 既不回包也不关连接，浏览器只能一直干等
+                if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "application/x-www-form-urlencoded") // 如果 Content-Type 是 application/x-www-form-urlencoded，表示发送的是表单数据
+                {
+                    if (handleFormSubmit(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理表单提交成功，返回 true 表示已生成响应
+                    {
+                        // 认证结果已经算好，交给 HandleSend 统一回包
+                        requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                        modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
+                        LOGI << "客户端 " << m_clientFd << " 的表单提交处理完成，等待回包";
+                    }
+                    else
+                    {
+                        // 请求体没收全，保持读事件监听等下一批数据
+                        modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
+                    }
+                    break;
+                }
                 if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "multipart/form-data") // 如果 Content-Type 是 multipart/form-data，表示发送的是文件
                 {                                                                                 // 如果发送的是文件
 
@@ -678,23 +697,6 @@ void HandleRecv::process()
                         else
                         {
                             // 分片还没收全，保持读监听等下一批数据
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
-                        }
-                        break;
-                    }
-                    // 表单提交（登录 / 注册）：单列一个分支，别让它落进文件上传逻辑
-                    if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "application/x-www-form-urlencoded") // 如果 Content-Type 是 application/x-www-form-urlencoded，表示发送的是表单数据
-                    {
-                        if (handleFormSubmit(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理表单提交成功，返回 true 表示已生成响应
-                        {
-                            // 认证结果已经算好，交给 HandleSend 统一回包
-                            requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
-                            LOGI << "客户端 " << m_clientFd << " 的表单提交处理完成，等待回包";
-                        }
-                        else
-                        {
-                            // 请求体没收全，保持读事件监听等下一批数据
                             modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
                         }
                         break;
@@ -1011,27 +1013,38 @@ void HandleSend::process()
         }
         // 根据请求类型构造响应
         // 文件列表请求
-        if (opera == "/")
+                // 首页 "/" 与旧的 "/filelist" 都指向文件列表，必须先登录：
+        // 否则直接输根路径就能把 filedir 里所有文件看一遍，登录形同虚设
+        if (opera == "/" || opera == "filelist")
         {
-            // 如果是根目录，返回文件夹中所有文件名字
-            // 添加状态行（构建状态行）
-            responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
-            // 生成文件列表HTML
-            getFileLIstPage(responseStatus[m_clientFd].msgBody);
-            // 构建消息头
-            responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].msgBody.size();
-            // 根据消息体的数据长度添加头部信息
-            responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(to_string(responseStatus[m_clientFd].msgBodyLen), "html");
-            // 加入一个空行
-            responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
-            // 发送阶段用的是 beforeBodyMsgLen（状态行+首部的字节数），必须在这里赋值；
-            // msgBodyLen 要保留为 HTML 正文长度，不能覆盖成首部长度
-            responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
-            // 设置标识、转换到发送数据的状态
-            responseStatus[m_clientFd].bodyType = HTML_TYPE;   // 设置消息体的类型为 HTML
-            responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
-            responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置当前已发送的数据长度为0
-            LOGI << "客户端 " << m_clientFd << " 的响应消息用来返回文件列表页面，状态行和消息体已构建完成" << endl;
+            std::string curUser;
+            if (!validateSession(responseStatus[m_clientFd].sessionToken, curUser))
+            {
+                LOGI << "客户端 " << m_clientFd << " 未登录访问文件列表，跳转登录页";
+                replyRedirect("/login", "");
+            }
+            else
+            {
+                // 如果是根目录，返回文件夹中所有文件名字
+                // 添加状态行（构建状态行）
+                responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
+                // 生成文件列表HTML
+                getFileLIstPage(responseStatus[m_clientFd].msgBody);
+                // 构建消息头
+                responseStatus[m_clientFd].msgBodyLen = responseStatus[m_clientFd].msgBody.size();
+                // 根据消息体的数据长度添加头部信息
+                responseStatus[m_clientFd].beforeBodyMsg += getMessHeader(to_string(responseStatus[m_clientFd].msgBodyLen), "html");
+                // 加入一个空行
+                responseStatus[m_clientFd].beforeBodyMsg += "\r\n";
+                // 发送阶段用的是 beforeBodyMsgLen（状态行+首部的字节数），必须在这里赋值；
+                // msgBodyLen 要保留为 HTML 正文长度，不能覆盖成首部长度
+                responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();
+                // 设置标识、转换到发送数据的状态
+                responseStatus[m_clientFd].bodyType = HTML_TYPE;   // 设置消息体的类型为 HTML
+                responseStatus[m_clientFd].status = HANDLE_HEAD;   // 设置状态为处理消息头
+                responseStatus[m_clientFd].curStatusHasSenLen = 0; // 设置当前已发送的数据长度为0
+                LOGI << "客户端 " << m_clientFd << " 的响应消息用来返回文件列表页面，状态行和消息体已构建完成" << endl;
+            }
         }
         else if (opera == "download")
         {
@@ -1614,6 +1627,11 @@ void HandleSend::getFileVec(const string dirName, vector<string> &resVec)
         }
         string name = stdinfo->d_name;   // 获取文件名
         if (name == "." || name == "..") // 如果是当前目录或上级目录，跳过
+        {
+            continue;
+        }
+        // 以 . 开头的隐藏文件（.gitkeep 等）不列进页面
+        if (name.empty() || name[0] == '.')
         {
             continue;
         }
