@@ -442,33 +442,44 @@ void EventBase::closeAll(int epollFd)
 // 信号事件处理：从统一事件源管道读出信号值
 void HandleSig::process()
 {
-    char signo = 0;                            // 用于保存读出的信号值
-    ssize_t n = read(m_pipeReadFd, &signo, 1); // 从管道读出信号值
-    if (n <= 0)                                // 读出失败或管道已关闭，直接返回
+    // 读端注册的是 EPOLLIN|EPOLLET|EPOLLONESHOT：这里必须一次把管道读干，
+    // 再重新武装。旧写法每次只 read 1 字节 + 水平触发，主线程会反复取到
+    // 同一个 fd 并派发空任务，一次 SIGALRM 能放大成上千个 HandleSig，
+    // 把事件队列和日志打爆，真正的注册/登录请求只能排队（浏览器转圈）。
+    bool sawAlarm = false;
+    for (;;)
     {
-        return; // 读出失败或管道已关闭，直接返回
+        char signo = 0;
+        ssize_t n = read(m_pipeReadFd, &signo, 1);
+        if (n <= 0)
+        {
+            break; // EAGAIN：已读干；0 表示对端关闭
+        }
+        if (signo == SIGALRM)
+        {
+            sawAlarm = true;
+        }
     }
 
-    if (signo == SIGALRM) // 如果读出的信号值是 SIGALRM，表示定时器到期
+    if (sawAlarm)
     {
         // 定时器到期检查：关闭所有空闲超时的连接
         if (m_timerList != nullptr)
         {
-            m_timerList->tick(); // 调用定时器链表的 tick 方法，检查并关闭所有空闲超时的连接
+            m_timerList->tick();
         }
 
-        // 每 60 次心跳清一次超时未完成的上传（1 小时没动就删掉三件套），
-        // 否则中断的 .part 会一直占着磁盘
-        static int cleanupTick = 0; // 静态变量，记录心跳次数
-        if (++cleanupTick >= 60)    // 每 60 次心跳清一次超时未完成的上传
+        // 每 60 次心跳清一次超时未完成的上传（1 小时没动就删三件套）
+        static int cleanupTick = 0;
+        if (++cleanupTick >= 60)
         {
-            cleanupTick = 0;                              // 重置心跳次数
-            UploadManager::instance().cleanupStale(3600); // 调用 UploadManager 清理超时未完成的上传，超时时间为 3600 秒（1 小时）
+            cleanupTick = 0;
+            UploadManager::instance().cleanupStale(3600);
         }
-
-        // 重新设置闹钟，保持每秒一次心跳
-        alarm(1);
     }
+
+    // 重新武装管道读端，等下一次信号（不清零就会永久静默，定时器不再走）
+    modifyWaitFd(m_epollFd, m_pipeReadFd, true, true, false);
 }
 
 // 处理新连接事件
@@ -656,7 +667,10 @@ void HandleRecv::process()
                 requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                 modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                 LOGI << "客户端 " << m_clientFd << " 发送 GET 请求，已将请求资源构成 Response 写事件等待发送数据";
-                break;
+                requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                return;
+
             }
 
             // POST请求处理（文件上传）
@@ -676,31 +690,29 @@ void HandleRecv::process()
                         requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                         modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                         LOGI << "客户端 " << m_clientFd << " 的表单提交处理完成，等待回包";
+                        requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                        LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                        return;
                     }
-                    else
-                    {
-                        // 请求体没收全，保持读事件监听等下一批数据
-                        modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
-                    }
-                    break;
+                    // 数据没收全：继续 recv 循环把本批数据读干；等 recv 返回 EAGAIN 时由统一分支重挂 EPOLLIN
+                    continue;
                 }
+                if (firstSegment(stripQuery(requestStatus[m_clientFd].rquestResourse)) == "upload") // 如果请求路径的第一段是 "upload"，表示这是一个文件上传请求
+                {
+                    if (processResumableUpload(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理分片上传成功，返回 true 表示已生成响应
+                    {
+                        requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
+                        modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
+                        requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                        LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                        return;
+                    }
+                    // 数据没收全：继续 recv 循环把本批数据读干；等 recv 返回 EAGAIN 时由统一分支重挂 EPOLLIN
+                    continue;
+                }
+
                 if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "multipart/form-data") // 如果 Content-Type 是 multipart/form-data，表示发送的是文件
                 {                                                                                 // 如果发送的是文件
-
-                    if (firstSegment(stripQuery(requestStatus[m_clientFd].rquestResourse)) == "upload") // 如果请求路径的第一段是 "upload"，表示这是一个文件上传请求
-                    {
-                        if (processResumableUpload(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理分片上传成功，返回 true 表示已生成响应
-                        {
-                            requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
-                        }
-                        else
-                        {
-                            // 分片还没收全，保持读监听等下一批数据
-                            modifyWaitFd(m_epollFd, m_clientFd, true, true, false);
-                        }
-                        break;
-                    }
 
                     // 文件上传状态1：处理开始边界
                     if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "multipart/form-data")
@@ -736,7 +748,10 @@ void HandleRecv::process()
                                     requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                                     modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置可读事件和可写事件，用于发送重定向回复报文
                                     LOGE << "客户端 " << m_clientFd << " 的 POST 请求体中没有找到文件头开始边界，添加重定向 Response 写事件，使客户端重定向到文件列表";
-                                    break;
+                                    requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                                    LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                                    return;
+
                                 }
                             }
                         }
@@ -861,7 +876,10 @@ void HandleRecv::process()
                             requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                             modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                             LOGI << "客户端 " << m_clientFd << " 的 POST 请求体处理完成，添加 Response 写事件，发送重定向报文刷新文件列表" << endl;
-                            break;
+                            requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                            LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                            return;
+
                         }
                     }
                     else
@@ -871,26 +889,30 @@ void HandleRecv::process()
                         requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                         modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
                         LOGE << "客户端 " << m_clientFd << " 的 POST 请求中接收到不能处理的数据，添加 Response 写事件，返回重定向到文件列表的报文";
-                        break;
+                        requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
+                        LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+                        return;
+
                     }
                 }
             }
         }
-        // 请求处理完成后的清理工作
-        if (requestStatus[m_clientFd].status == HADNLE_COMPLATE) // 如果请求处理完成
-        {                                                        // 如果请求处理完成，将该套接字对应的请求删除
-            LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
-            // 成功完成，删除请求状态（erase 内部已加锁）
-            requestStatus.erase(m_clientFd);
-        }
-        else if (requestStatus[m_clientFd].status == HANDLE_ERROR)
-        {
-            // 错误处理: 关闭连接并清理资源
-            // 请求处理错误，关闭该文件描述符，将该套接字对应的请求删除，从监听列表中删除该文件描述符
-            LOGE << "客户端 " << m_clientFd << " 的请求消息处理失败，关闭连接";
-            // 统一关闭流程：摘定时器、清状态表、摘 epoll、关套接字（含 TLS 会话）
-            EventBase::closeConnection(m_epollFd, m_clientFd);
-        }
+    }
+
+    // 请求处理完成后的清理工作
+    if (requestStatus[m_clientFd].status == HADNLE_COMPLATE) // 如果请求处理完成
+    {                                                        // 如果请求处理完成，将该套接字对应的请求删除
+        LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
+        // 成功完成，删除请求状态（erase 内部已加锁）
+        requestStatus.erase(m_clientFd);
+    }
+    else if (requestStatus[m_clientFd].status == HANDLE_ERROR)
+    {
+        // 错误处理: 关闭连接并清理资源
+        // 请求处理错误，关闭该文件描述符，将该套接字对应的请求删除，从监听列表中删除该文件描述符
+        LOGE << "客户端 " << m_clientFd << " 的请求消息处理失败，关闭连接";
+        // 统一关闭流程：摘定时器、清状态表、摘 epoll、关套接字（含 TLS 会话）
+        EventBase::closeConnection(m_epollFd, m_clientFd);
     }
 };
 // 处理发送数据事件
@@ -1285,7 +1307,7 @@ void HandleSend::process()
                     // 如果不是缓冲区满，设置发送失败状态，并退出循环
                     responseStatus[m_clientFd].status = HANDLE_ERROR;
                     LOGE << "发送响应体和消息首部时返回 -1 (errno = " << errno << ")";
-                    break;
+                    continue; // 交给下方 HANDLE_ERROR 清理分支统一关连接
                 }
                 // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发
                 break; // EAGAIN错误等待下次继续发送
@@ -1329,7 +1351,7 @@ void HandleSend::process()
                         // 如果不是缓冲区满，设置发送失败状态，并退出循环
                         responseStatus[m_clientFd].status = HANDLE_ERROR;
                         LOGE << "发送 HTML 消息体时返回 -1 (errno = " << errno << ")";
-                        break;
+                        continue; // 交给下方 HANDLE_ERROR 清理分支统一关连接
                     }
                     // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发送
                     break; // EAGAIN错误等待下次继续发送
@@ -1351,7 +1373,7 @@ void HandleSend::process()
                     responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为正在处理消息体的状态
                     responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
                     LOGI << "客户端 " << m_clientFd << " 请求的是 HTML 文件，文件发送成功";
-                    break;
+                    continue; // 不能 break：要回到循环顶部走下方「发送完毕后的清理工作」
                 }
             }
             // 检查是否发送完成
@@ -1370,7 +1392,7 @@ void HandleSend::process()
                             // 如果不是缓冲区满，设置发送失败状态，并退出循环
                             responseStatus[m_clientFd].status = HANDLE_ERROR;
                             LOGE << "发送 HTML 消息体时返回 -1 (errno = " << errno << ")";
-                            break;
+                            continue; // 交给下方 HANDLE_ERROR 清理分支统一关连接
                         }
 
                         // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发送
@@ -1390,7 +1412,7 @@ void HandleSend::process()
                         responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为正在处理消息体的状态
                         responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
                         LOGI << "客户端 " << m_clientFd << " 请求的是 HTML 文件，文件发送成功";
-                        break;
+                        continue; // 不能 break：要回到循环顶部走下方「发送完毕后的清理工作」
                     }
                 }
                 else if (responseStatus[m_clientFd].bodyType == FILE_TYPE)
@@ -1408,9 +1430,9 @@ void HandleSend::process()
                         if (errno != EAGAIN)
                         {
                             // 如果不是缓冲区满，设置发送失败状态
-                            requestStatus[m_clientFd].status = HANDLE_ERROR;
+                            responseStatus[m_clientFd].status = HANDLE_ERROR;
                             LOGE << "发送文件时返回 -1 (errno = " << errno << ")";
-                            break;
+                            continue; // 交给下方 HANDLE_ERROR 清理分支统一关连接
                         }
                         // 如果缓冲区已满，退出循环，下面会重置 EPOLLOUT 事件，等待下次进入函数继续发送
                         break;
@@ -1433,7 +1455,7 @@ void HandleSend::process()
                         responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
 
                         LOGI << "客户端 " << m_clientFd << " 请求的文件发送完成";
-                        break;
+                        continue; // 不能 break：要回到循环顶部走下方「发送完毕后的清理工作」
                     }
                 }
                 else if (responseStatus[m_clientFd].bodyType == EMPTY_TYPE)
@@ -1442,14 +1464,14 @@ void HandleSend::process()
                     responseStatus[m_clientFd].status = HADNLE_COMPLATE; // 设置为事件处理完成
                     responseStatus[m_clientFd].curStatusHasSenLen = 0;   // 设置已经发送的数据长度为 0
                     LOGI << "客户端 " << m_clientFd << " 的重定向报文发送成功";
-                    break;
+                    continue; // 不能 break：要回到循环顶部走下方「发送完毕后的清理工作」
                 }
             }
 
             // 错误处理
             if (responseStatus[m_clientFd].status == HANDLE_ERROR)
             { // 如果是出错状态，退出 while 处理
-                break;
+                continue;
             }
         }
         // 发送完毕之后的清理工作
@@ -1471,6 +1493,7 @@ void HandleSend::process()
             modifyWaitFd(m_epollFd, m_clientFd, true, true, false); // 不再监听写事件
             touchConnTimer(m_clientFd);                             // 续期空闲超时，避免大文件发送中途被定时器掐断
             LOGI << "客户端 " << m_clientFd << " 的响应报文发送成功";
+            return; // 重新挂好 EPOLLIN 后结束，等同一连接上的下一个请求
         }
         else if (responseStatus[m_clientFd].status == HANDLE_ERROR)
         {
@@ -1483,13 +1506,11 @@ void HandleSend::process()
             }
             EventBase::closeConnection(m_epollFd, m_clientFd); // 关闭连接并清理资源
             LOGE << "客户端 " << m_clientFd << " 的响应报文发送失败，连接已关闭";
+            return; // 连接已关闭，结束
         }
-        { // 如果不是完成了数据传输或出错，应该重置 EPOLLSHOT 事件，保证写事件可以继续产生，继续传输数据
-            modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
-
-            // 退出函数，当执行失败时或数据传输完成时才需要关闭文件
-            return;
-        }
+    // 还没发完（EAGAIN）：继续监听写事件并重新武装 ONESHOT，等下次 EPOLLOUT 接着发
+    modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+    return;
 
         // 文件描述符已在上面的成功/失败分支里关闭，这里不再重复处理
         // （原实现在 erase 之后读 bodyType，属于未定义行为）

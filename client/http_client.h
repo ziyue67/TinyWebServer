@@ -301,6 +301,7 @@ namespace httpc
         {                                    // 读多了，截断
             body.resize(resp.contentLength); // 截断多余的字节
         }
+        return true; // 读满/截断完成（原来漏了这行：-O0 下编译器在函数尾补 ud2，客户端直接 SIGILL）
     }
     // 发一个 GET，useRange 为 true 时带上 Range 头
     inline bool sendGetRequest(int fd, const Url &url, bool useRange,

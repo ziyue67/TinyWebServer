@@ -249,7 +249,7 @@ bool UploadManager::writeChunk(const std::string &hash, const std::string &fileN
         err = "文件名非法";
         return false;
     }
-    if (total <= 0 || start <= 0 || len == 0)
+    if (total <= 0 || start < 0 || len == 0) // 第一片 start 就是 0，原来写成 start <= 0 会把所有上传的首片拒掉
     { // 判断 total、start、len 是否为非法值
         err = "分片参数非法";
         return false;
@@ -358,7 +358,10 @@ bool UploadManager::writeChunk(const std::string &hash, const std::string &fileN
             err = "区间已覆盖完整，但文件实际大小与总大小不符，拒绝合并";
             return false;
         }
-        string finalPath = m_dir + "/" + base; // 构建最终文件路径
+        string finalDir = m_dir; // 最终文件移出暂存目录到上一级（filedir/.upload -> filedir），否则网页列表看不到上传的文件
+        string::size_type slash = finalDir.find_last_of('/');
+        finalDir = (slash == string::npos) ? string(".") : finalDir.substr(0, slash);
+        string finalPath = finalDir + "/" + base; // 构建最终文件路径
         if (rename(part.c_str(), finalPath.c_str()) != 0)
         { // 将 .part 文件重命名为最终文件
             err = std::string("合并失败：") + strerror(errno);

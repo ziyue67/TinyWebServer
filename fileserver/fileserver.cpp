@@ -166,7 +166,9 @@ int WebServer::epollAddEventPipe()
         return -3;
     }
     // 将管道读端添加到epoll监控（水平触发模式）
-    ret = addWaitFd(m_epollfd, eventHandlerPipe[0]);
+    ret = // 统一事件源读端必须 ET+ONESHOT：水平触发下主线程不等 worker 读走就再次 epoll_wait，
+    ret = // 同一个 fd 会被连续派发，一次 SIGALRM 放大成上千个空 HandleSig 把线程池打满
+    ret = addWaitFd(m_epollfd, eventHandlerPipe[0], true, true);
     if (ret != 0)
     {
         LOGE << "添加监控pipe[0]失败";
