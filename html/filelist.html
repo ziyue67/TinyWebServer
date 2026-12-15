@@ -205,12 +205,269 @@
             </table>
         </div>
 
+        <div class="card" style="margin-top:18px">
+            <h1 style="font-size:18px;margin-bottom:4px">上传文件</h1>
+            <p class="sub">支持断点续传：分片上传，中断后重新选择同一个文件会从已传位置继续（与 ul_client 共用服务端进度）；大文件建议用下方客户端</p>
+            <form id="uploadForm" method="post" action="/upload" enctype="multipart/form-data"
+                style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+                <input type="file" id="uploadFile" name="file" required style="flex:1;min-width:220px;font-size:14px">
+                <button type="submit" id="uploadBtn"
+                    style="padding:9px 22px;font-size:14px;color:#fff;background:#2563eb;border:0;border-radius:8px;cursor:pointer">上传</button>
+                <button type="button" id="pauseBtn"
+                    style="display:none;padding:9px 18px;font-size:14px;color:#374151;background:#e5e7eb;border:0;border-radius:8px;cursor:pointer">暂停</button>
+            </form>
+            <div id="uploadInfo" style="display:none;margin-top:12px;font-size:13px;color:#4b5563;word-break:break-all"></div>
+            <div id="uploadBarWrap" style="display:none;margin-top:8px;height:8px;background:#eef2f7;border-radius:6px;overflow:hidden">
+                <div id="uploadBar" style="height:100%;width:0;background:#2563eb;transition:width .12s linear"></div>
+            </div>
+        </div>
+
         <div class="tip">
             <b>大文件请走客户端</b>：网页下载是单线程、无续传、无速度显示。<br>
             上传（支持断点续传，可中途停服务器）：<code>./ul_client http://&lt;IP&gt;:10086/upload 本地文件 8388608 3</code><br>
             下载（多线程 + 进度条）：<code>./dl_client http://&lt;IP&gt;:10086/download/文件名 保存路径 4</code>
         </div>
     </main>
+<script>
+(function () {
+  var form = document.getElementById('uploadForm');
+  var fileInput = document.getElementById('uploadFile');
+  var uploadBtn = document.getElementById('uploadBtn');
+  var pauseBtn = document.getElementById('pauseBtn');
+  var info = document.getElementById('uploadInfo');
+  var barWrap = document.getElementById('uploadBarWrap');
+  var bar = document.getElementById('uploadBar');
+  var CHUNK = 4 * 1024 * 1024; // 4MB/片
+  var state = { xhr: null, busy: false, paused: false, doneBase: 0 };
+
+  function fmt(n) {
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + ' GB';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+  function showInfo(text) { info.style.display = 'block'; info.textContent = text; }
+  function setProgress(done, total) {
+    barWrap.style.display = 'block';
+    var p = total > 0 ? Math.min(100, done * 100 / total) : 0;
+    bar.style.width = p.toFixed(2) + '%';
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function abortedErr() { var e = new Error('已暂停'); e.aborted = true; return e; }
+
+  // FNV-1a 64，与 client/upload_client.cpp 的 makeHash 完全一致：
+  // 混入 name + "-size-" + 首/中/尾各最多 1MB 抽样。服务端拿它当 .part 文件名，
+  // 所以中断后重选同一文件、甚至改用 ul_client，都能命中同一份断点。
+  var H_LO = 1939669891, H_HI = 342167472; // 1469598103934665603 的低/高 32 位（客户端原常量）
+  function mixBytes(st, bytes) {
+    var lo = st[0], hi = st[1];
+    for (var i = 0; i < bytes.length; i++) {
+      lo = (lo ^ bytes[i]) >>> 0;
+      var p = lo * 435;
+      var carry = Math.floor(p / 4294967296);
+      var nlo = p % 4294967296;
+      hi = (hi * 435 + lo * 256 + carry) % 4294967296;
+      lo = nlo;
+    }
+    st[0] = lo; st[1] = hi;
+  }
+  function hex8(x) { var t = (x >>> 0).toString(16); while (t.length < 8) t = '0' + t; return t; }
+  async function makeHash(file) {
+    var st = [H_LO, H_HI];
+    mixBytes(st, new TextEncoder().encode(file.name));
+    mixBytes(st, new TextEncoder().encode('-' + file.size + '-'));
+    var K = 1048576;
+    var offsets = [0,
+      file.size > K ? Math.floor(file.size / 2) - (K >> 1) : 0,
+      file.size > K ? file.size - K : 0];
+    for (var i = 0; i < offsets.length; i++) {
+      var off = offsets[i];
+      var got = Math.min(K, file.size - off);
+      if (off < 0 || got <= 0) continue;
+      var ab = await file.slice(off, off + got).arrayBuffer();
+      mixBytes(st, new Uint8Array(ab));
+    }
+    return hex8(st[1]) + hex8(st[0]);
+  }
+
+  function parseRanges(text) {
+    var out = [];
+    (text || '').trim().split(',').forEach(function (part) {
+      var ab = part.split('-');
+      if (ab.length !== 2) return;
+      var a = parseInt(ab[0], 10), b = parseInt(ab[1], 10);
+      if (!isNaN(a) && !isNaN(b) && b >= a) out.push([a, b]);
+    });
+    out.sort(function (x, y) { return x[0] - y[0]; });
+    var merged = [];
+    out.forEach(function (r) {
+      if (merged.length && r[0] <= merged[merged.length - 1][1] + 1) {
+        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], r[1]);
+      } else merged.push([r[0], r[1]]);
+    });
+    return merged;
+  }
+  function bytesOf(rs) { return rs.reduce(function (a, r) { return a + (r[1] - r[0] + 1); }, 0); }
+  function gapsOf(rs, total) {
+    var gaps = [], pos = 0;
+    rs.forEach(function (r) {
+      if (r[0] > pos) gaps.push([pos, r[0] - 1]);
+      if (r[1] + 1 > pos) pos = r[1] + 1;
+    });
+    if (pos < total) gaps.push([pos, total - 1]);
+    return gaps;
+  }
+  async function queryStatus(hash) {
+    var r = await fetch('/upload/status?hash=' + encodeURIComponent(hash), { cache: 'no-store' });
+    if (!r.ok) throw new Error('查询进度失败 HTTP ' + r.status);
+    return r.text();
+  }
+  function postChunk(file, hash, start, blob) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      state.xhr = xhr;
+      var q = '/upload?hash=' + encodeURIComponent(hash) +
+              '&name=' + encodeURIComponent(file.name) +
+              '&total=' + file.size + '&start=' + start;
+      xhr.open('POST', q, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = function (e) {
+        if (e.lengthComputable) setProgress(state.doneBase + e.loaded, file.size);
+      };
+      xhr.onload = function () {
+        state.xhr = null;
+        var text = (xhr.responseText || '').trim();
+        if (xhr.status === 200 && text.indexOf('OK') === 0) resolve(text);
+        else reject(new Error(text || ('HTTP ' + xhr.status)));
+      };
+      xhr.onerror = function () { state.xhr = null; reject(new Error('网络错误')); };
+      xhr.onabort = function () { state.xhr = null; reject(abortedErr()); };
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadFile(file) {
+    state.busy = true; state.paused = false; state.doneBase = 0;
+    uploadBtn.disabled = true; fileInput.disabled = true;
+    pauseBtn.style.display = 'inline-block'; pauseBtn.textContent = '暂停';
+    pauseBtn.style.background = '#e5e7eb'; pauseBtn.style.color = '#374151';
+    uploadBtn.textContent = '上传中…';
+    showInfo('正在计算文件标识（抽样首/中/尾各 1MB）…');
+    setProgress(0, file.size);
+    try {
+      var hash = await makeHash(file);
+      state.hash = hash; // 记住标识，取消上传时要用它调 /upload/abort
+      showInfo('标识 ' + hash + '，正在查询服务端已收进度…');
+      var ranges = parseRanges(await queryStatus(hash));
+      var done = bytesOf(ranges);
+      state.doneBase = done;
+      setProgress(done, file.size);
+      if (done < file.size) {
+        showInfo((done > 0 ? '检测到服务端已有 ' + fmt(done) + '，断点续传中…' : '开始上传…'));
+        var gaps = gapsOf(ranges, file.size);
+        for (var gi = 0; gi < gaps.length; gi++) {
+          var g = gaps[gi];
+          for (var pos = g[0]; pos <= g[1]; pos += CHUNK) {
+            if (state.paused) throw abortedErr();
+            var end = Math.min(pos + CHUNK - 1, g[1]);
+            var blob = file.slice(pos, end + 1);
+            var attempt = 0;
+            for (;;) {
+              try {
+                await postChunk(file, hash, pos, blob);
+                break;
+              } catch (err) {
+                if (err && err.aborted) throw err;
+                attempt++;
+                if (attempt > 3 || state.paused) {
+                  if (state.paused) throw abortedErr();
+                  throw err;
+                }
+                await sleep(400 * attempt);
+              }
+            }
+            state.doneBase = end + 1;
+            setProgress(state.doneBase, file.size);
+            var pct = (state.doneBase * 100 / file.size).toFixed(1);
+            showInfo('上传中… ' + pct + '%（' + fmt(state.doneBase) + ' / ' + fmt(file.size) + '）');
+          }
+        }
+      }
+      // 收尾：再向服务端确认一次区间是否已覆盖完整
+      var finalDone = bytesOf(parseRanges(await queryStatus(hash)));
+      setProgress(finalDone, file.size);
+      if (finalDone < file.size) throw new Error('上传未完成，服务端已有 ' + fmt(finalDone) + ' / ' + fmt(file.size));
+      if (state.paused) throw abortedErr();
+      showInfo('上传完成（' + fmt(file.size) + '），正在刷新文件列表…');
+      setTimeout(function () { location.reload(); }, 400);
+    } catch (err) {
+      if (err && err.aborted) {
+        state.paused = true;
+        showInfo('已暂停，服务端已保存 ' + fmt(state.doneBase) + ' / ' + fmt(file.size) + '。点「继续上传」从断点继续；刷新后重选同一文件也会自动续传。');
+        pauseBtn.textContent = '取消上传';
+        pauseBtn.style.background = '#fee2e2'; pauseBtn.style.color = '#b91c1c';
+        uploadBtn.textContent = '继续上传';
+      } else {
+        showInfo('上传失败：' + (err && err.message ? err.message : err) + '（可选择同一文件再点「上传」，会从断点续传）');
+        uploadBtn.textContent = '上传';
+      }
+    } finally {
+      state.busy = false;
+      uploadBtn.disabled = false; fileInput.disabled = false;
+      if (!state.paused) { pauseBtn.style.display = 'none'; uploadBtn.textContent = '上传'; }
+    }
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    if (state.busy) return;
+    var f = fileInput.files && fileInput.files[0];
+    if (!f) { showInfo('请先选择文件'); return; }
+    uploadFile(f);
+  });
+  pauseBtn.addEventListener('click', async function () {
+    if (state.busy) {
+      if (!state.paused) { // 暂停
+        state.paused = true;
+        if (state.xhr) state.xhr.abort();
+      }
+      return;
+    }
+    if (state.paused) { // 取消上传：清掉服务端断点，界面复位
+      var hash = state.hash;
+      state.paused = false; state.hash = null; state.doneBase = 0;
+      if (hash) {
+        try { await fetch('/upload/abort?hash=' + encodeURIComponent(hash), { cache: 'no-store' }); } catch (e) {}
+      }
+      fileInput.value = '';
+      uploadBtn.textContent = '上传';
+      pauseBtn.style.display = 'none';
+      pauseBtn.textContent = '暂停';
+      pauseBtn.style.background = '#e5e7eb'; pauseBtn.style.color = '#374151';
+      barWrap.style.display = 'none';
+      info.style.display = 'none';
+    }
+  });
+  fileInput.addEventListener('change', function () {
+    if (state.busy) return;
+    state.paused = false; uploadBtn.textContent = '上传'; pauseBtn.style.display = 'none';
+    pauseBtn.textContent = '暂停'; pauseBtn.style.background = '#e5e7eb'; pauseBtn.style.color = '#374151';
+    var f = fileInput.files && fileInput.files[0];
+    if (!f) { info.style.display = 'none'; barWrap.style.display = 'none'; return; }
+    showInfo('已选择：' + f.name + '（' + fmt(f.size) + '）。点「上传」开始；中断后重选同一文件会自动续传。');
+    makeHash(f).then(function (h) {
+      return queryStatus(h).then(function (t) {
+        var done = bytesOf(parseRanges(t));
+        if (done > 0 && done < f.size) {
+          state.doneBase = done;
+          setProgress(done, f.size);
+          showInfo('检测到服务端已有该文件断点 ' + fmt(done) + ' / ' + fmt(f.size) + '，点「上传」将从断点续传。');
+        }
+      });
+    }).catch(function () {});
+  });
+})();
+</script>
 </body>
 
 </html>

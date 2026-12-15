@@ -44,3 +44,4 @@ db/users.db-shm
 db/users.db-wal
 dl_client
 ul_client
+ck.txt

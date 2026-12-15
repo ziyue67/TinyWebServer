@@ -554,7 +554,7 @@ void HandleRecv::process()
     // 如果该文件描述符没有对应的Request对象，会自动创建一个新的
     requestStatus[m_clientFd];
     // 读取输入，检测是否是断开连接，否则处理请求
-    char buf[2048];  // 数据接收缓冲区
+    char buf[65536]; // 数据接收缓冲区（原 2048 太小：网页上传每个 recv 批次都会 open/write/close 一次文件，2MB 要 1024 次，放到 64KB 提速 30 倍）
     int recvLen = 0; // 实际接收到的数据长度
     while (1)
     {
@@ -697,7 +697,10 @@ void HandleRecv::process()
                     // 数据没收全：继续 recv 循环把本批数据读干；等 recv 返回 EAGAIN 时由统一分支重挂 EPOLLIN
                     continue;
                 }
-                if (firstSegment(stripQuery(requestStatus[m_clientFd].rquestResourse)) == "upload") // 如果请求路径的第一段是 "upload"，表示这是一个文件上传请求
+                // 断点续传客户端（ul_client / curl --data-binary）：Content-Type 不是 multipart/form-data；
+                // 浏览器网页表单上传是 multipart/form-data 的 POST /upload，留给下面的 multipart 分支
+                if (firstSegment(stripQuery(requestStatus[m_clientFd].rquestResourse)) == "upload" &&
+                    requestStatus[m_clientFd].msgHeader["Content-Type"] != "multipart/form-data")
                 {
                     if (processResumableUpload(m_clientFd, requestStatus[m_clientFd], responseStatus[m_clientFd])) // 如果处理分片上传成功，返回 true 表示已生成响应
                     {
@@ -709,6 +712,21 @@ void HandleRecv::process()
                     }
                     // 数据没收全：继续 recv 循环把本批数据读干；等 recv 返回 EAGAIN 时由统一分支重挂 EPOLLIN
                     continue;
+                }
+
+                // 网页表单上传必须已登录（首页本来就要登录，这里拦住直接伪造的 POST）
+                if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "multipart/form-data")
+                {
+                    string uploadUser;
+                    if (!validateSession(cookieValue(requestStatus[m_clientFd].msgHeader["Cookie"], "sessionid"), uploadUser))
+                    {
+                        LOGW << "客户端 " << m_clientFd << " 未登录尝试网页上传，跳回登录页";
+                        responseStatus[m_clientFd].bodyFileName = "/redirect";
+                        requestStatus[m_clientFd].status = HADNLE_COMPLATE;
+                        modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+                        requestStatus.erase(m_clientFd);
+                        return;
+                    }
                 }
 
                 if (requestStatus[m_clientFd].msgHeader["Content-Type"] == "multipart/form-data") // 如果 Content-Type 是 multipart/form-data，表示发送的是文件
@@ -774,6 +792,20 @@ void HandleRecv::process()
                                     // 检测是否为空行，如果是空行，修改状态，退出
                                     if (strLine == "\r\n")
                                     {
+                                        // 网页上传的文件名只允许 filedir 下的单层文件名
+                                        string upName = requestStatus[m_clientFd].recvFileName;
+                                        if (!isSafeFileName(upName) || upName.find('/') != string::npos ||
+                                            upName.find('\\') != string::npos || upName == "." || upName == "..")
+                                        {
+                                            LOGE << "客户端 " << m_clientFd << " 网页上传文件名非法：" << upName;
+                                            responseStatus[m_clientFd].bodyFileName = "/redirect";
+                                            requestStatus[m_clientFd].status = HADNLE_COMPLATE;
+                                            modifyWaitFd(m_epollFd, m_clientFd, true, true, true);
+                                            requestStatus.erase(m_clientFd);
+                                            return;
+                                        }
+                                        // 同名旧文件先截断：之后每个 recv 批次都用 app 追加写入，不先清空会接到旧文件末尾
+                                        { ofstream truncOfs(("filedir/" + upName).c_str(), ios::out | ios::trunc | ios::binary); }
                                         requestStatus[m_clientFd].fileMsgStatus = FILE_CONTENT; // 修改状态为处理文件内容
                                         LOGI << "客户端 " << m_clientFd << " 的 POST 请求体中文件头处理成功，正在接收并保存文件内容...";
                                         break;
@@ -1169,6 +1201,16 @@ void HandleSend::process()
             string ranges = UploadManager::instance().receivedRanges(hash);    // 获取已收到的区间列表
             replyPlainText(ranges);                                            // 回复纯文本，内容是已收到的区间列表
             LOGI << "查询上传进度 hash=" << hash << " → \"" << ranges << "\""; // 记录日志，表示查询上传进度的 hash 值和返回的区间列表
+        }
+        else if (opera == "upload" && filename == "abort") // GET /upload/abort?hash=xxx —— 网页「取消上传」清掉服务端断点
+        {
+            string hash = queryValue(responseStatus[m_clientFd].rawQuery, "hash"); // 取查询串里的 hash 参数
+            if (!hash.empty())
+            {
+                UploadManager::instance().abort(hash); // 删掉 .part/.meta/.ranges 三件套
+            }
+            replyPlainText("OK"); // 回纯文本确认
+            LOGI << "取消上传，清理断点 hash=" << hash;
         }
         else if (opera == "upload_result") // 处理上传结果
         {
