@@ -75,6 +75,32 @@ string urlDecode(const string &text, bool plusAsSpace)
     return out;
 }
 
+// 路径段百分号编码：只保留 A-Z a-z 0-9 - . _ ~，其余字节按 %XX 编码。
+// 用于把服务端文件名拼进 href / form action，中文、空格、#、%、? 等都能正确回传。
+string urlEncodePathSegment(const string &text)
+{
+    static const char *hexDigits = "0123456789ABCDEF";
+    string out;
+    out.reserve(text.size() * 3);
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+        bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~';
+        if (unreserved)
+        {
+            out.push_back(static_cast<char>(c));
+        }
+        else
+        {
+            out.push_back('%');
+            out.push_back(hexDigits[(c >> 4) & 0x0F]);
+            out.push_back(hexDigits[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
 // 解析 application/x-www-form-urlencoded 的请求体，得到键值对
 unordered_map<string, string> parseFormBody(const string &body)
 {

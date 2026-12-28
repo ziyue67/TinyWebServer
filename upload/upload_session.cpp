@@ -15,6 +15,7 @@
 #include <dirent.h> // 为了使用 opendir()、readdir()、closedir() 等函数
 
 #include "../log/log.h"
+#include "../utils/md5.h"
 
 namespace // 命名空间
 {
@@ -235,7 +236,7 @@ long long UploadManager::totalSize(const string &hash)
 }
 // 写入一个分片。start 可以是任意偏移，不要求连续
 //   finished 输出参数：true 表示区间已覆盖完整并已合并进 filedir/
-bool UploadManager::writeChunk(const std::string &hash, const std::string &fileName, long long total, long long start, const char *data, size_t len, bool &finished, std::string &err)
+bool UploadManager::writeChunk(const std::string &hash, const std::string &fileName, long long total, long long start, const char *data, size_t len, bool &finished, std::string &err, const std::string &expectMd5)
 {
     finished = false;                     // 初始化 finished 输出参数
     if (hash.empty() || hash.size() > 64) // 判断 hash 是否为空或长度超过 64
@@ -258,6 +259,33 @@ bool UploadManager::writeChunk(const std::string &hash, const std::string &fileN
     { // 判断分片的结束位置是否超过总大小
         err = "分片参数非法";
         return false;
+    }
+    // 可选的全文件 MD5：非空必须是 32 位十六进制，统一转小写后再比对
+    string md5lower = expectMd5;
+    for (size_t i = 0; i < md5lower.size(); ++i)
+    {
+        char ch = md5lower[i];
+        if (ch >= 'A' && ch <= 'F')
+        {
+            md5lower[i] = (char)(ch - 'A' + 'a');
+        }
+    }
+    if (!md5lower.empty())
+    {
+        if (md5lower.size() != 32)
+        {
+            err = "md5 参数非法（应为 32 位十六进制）";
+            return false;
+        }
+        for (size_t i = 0; i < md5lower.size(); ++i)
+        {
+            char ch = md5lower[i];
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            {
+                err = "md5 参数非法（应为 32 位十六进制）";
+                return false;
+            }
+        }
     }
     std::lock_guard<std::mutex> lk(m_mutex); // 保护 meta / ranges / rename 这一组动作
     string part = partPath(hash);            // 获取 .part 文件路径
@@ -357,6 +385,27 @@ bool UploadManager::writeChunk(const std::string &hash, const std::string &fileN
         { // 校验 .part 文件大小是否与总大小一致
             err = "区间已覆盖完整，但文件实际大小与总大小不符，拒绝合并";
             return false;
+        }
+        // 可选的全文件 MD5 校验：在合并进 filedir 之前对 .part 计算摘要，
+        // 不一致时清理三件套并报错，避免把损坏/错配的文件当正式文件发布
+        if (!md5lower.empty())
+        {
+            string actualMd5;
+            if (!wbe_md5::md5FileHex(part, actualMd5))
+            {
+                err = "全文件 MD5 计算失败";
+                return false;
+            }
+            if (actualMd5 != md5lower)
+            {
+                remove(part.c_str());
+                remove(meta.c_str());
+                remove(rangesPath(hash).c_str());
+                err = "全文件 MD5 校验不一致，已清理服务端分片";
+                LOGE << "全文件 MD5 校验不一致，hash=" << hash << " 期望 " << md5lower << " 实际 " << actualMd5;
+                return false;
+            }
+            LOGI << "全文件 MD5 校验通过：" << base << " " << actualMd5;
         }
         string finalDir = m_dir; // 最终文件移出暂存目录到上一级（filedir/.upload -> filedir），否则网页列表看不到上传的文件
         string::size_type slash = finalDir.find_last_of('/');

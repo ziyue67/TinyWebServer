@@ -183,6 +183,9 @@ public:
 
     // 原始查询串（bodyFileName 已去掉 ? 之后的部分，这里保留给 /upload/status 用）
     string rawQuery;
+
+    // 本次请求使用的 HTTP 方法，供 HandleSend 判断接口允许的方法（如 /delete 只接受 POST/DELETE）
+    string requestMethod;
 };
 
 #endif

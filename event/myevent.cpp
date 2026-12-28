@@ -354,11 +354,26 @@ namespace
             return false; // 请求体还没收全，需要继续等数据
         }
 
+        // 分片上传接口要求登录：未登录时丢弃已收的请求体，仍按上传结果协议返回 ERR，
+        // 这样连接可以继续复用，客户端也能拿到明确原因
+        string sessUser;
+        if (!validateSession(cookieValue(req.msgHeader["Cookie"], "sessionid"), sessUser))
+        {
+            req.recvMsg.erase(0, (size_t)req.contentLength);
+            resp.bodyFileName = "/upload_result";
+            resp.authRequest = true;
+            resp.authOk = false;
+            resp.authMsg = "未登录，请先登录后再上传";
+            LOGW << "未登录尝试分片上传，已拒绝";
+            return true;
+        }
+
         string q = queryPart(req.rquestResourse); // 取查询串部分（不含 '?'）
         string hash = queryValue(q, "hash");      // 取查询串里的 hash 参数
         string name = queryValue(q, "name");      // 取查询串里的 name 参数
         string total = queryValue(q, "total");    // 取查询串里的 total 参数
         string start = queryValue(q, "start");    // 取查询串里的 start 参数
+        string md5 = queryValue(q, "md5");        // 可选的全文件 MD5 校验参数
 
         string body = req.recvMsg.substr(0, (size_t)req.contentLength);
         // 取请求体的前 contentLength 字节作为本片数据
@@ -368,7 +383,7 @@ namespace
         string err;            // 用于保存错误信息
         bool ok = UploadManager::instance().writeChunk(hash, name,
                                                        atoll(total.c_str()), atoll(start.c_str()),
-                                                       body.data(), body.size(), finished, err);
+                                                       body.data(), body.size(), finished, err, md5);
         // 调用 UploadManager 写入分片数据，返回是否成功、是否完成、错误信息
         resp.bodyFileName = "/upload_result";                             // 响应结果文件名
         resp.authRequest = true;                                          // 复用标记：表示这是一次 POST 提交
@@ -652,10 +667,18 @@ void HandleRecv::process()
         if (requestStatus[m_clientFd].status == HANDLE_BODY)
         {
 
-            // GET请求处理
-            if (requestStatus[m_clientFd].requestMethod == "GET")
+            // 无需请求体的路由：除 GET 外，会改变服务端状态的 /delete 与 /upload/abort
+            // 也接受 POST/DELETE（RFC 9110 中 GET 应为安全方法）；方法校验在 HandleSend 里做
+            const string &reqMethod = requestStatus[m_clientFd].requestMethod;
+            string reqPathOnly = stripQuery(requestStatus[m_clientFd].rquestResourse);
+            bool stateChangingPath = (reqPathOnly.rfind("/delete/", 0) == 0) || (reqPathOnly == "/upload/abort");
+            bool noBodyRoute = (reqMethod == "GET") ||
+                               ((reqMethod == "POST" || reqMethod == "DELETE") && stateChangingPath &&
+                                requestStatus[m_clientFd].contentLength == 0);
+            if (noBodyRoute)
             {
-                responseStatus[m_clientFd].bodyFileName = stripQuery(requestStatus[m_clientFd].rquestResourse); // 去掉查询串，得到请求路径
+                responseStatus[m_clientFd].bodyFileName = reqPathOnly; // 去掉查询串，得到请求路径
+                responseStatus[m_clientFd].requestMethod = reqMethod;  // 记录方法，HandleSend 据此做方法校验
                 responseStatus[m_clientFd].sessionToken =
                     cookieValue(requestStatus[m_clientFd].msgHeader["Cookie"], "sessionid"); // 记录 Cookie 里的会话标识
                 // 记录 Range 头，HandleSend 据此决定整份发送还是 206 区间发送
@@ -666,11 +689,10 @@ void HandleRecv::process()
                 // 添加写事件监听
                 requestStatus[m_clientFd].status = HADNLE_COMPLATE;    // 将请求状态设置为处理完成
                 modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 添加写事件监听，准备发送响应数据
-                LOGI << "客户端 " << m_clientFd << " 发送 GET 请求，已将请求资源构成 Response 写事件等待发送数据";
+                LOGI << "客户端 " << m_clientFd << " 发送 " << reqMethod << " 请求，已将请求资源构成 Response 写事件等待发送数据";
                 requestStatus.erase(m_clientFd); // 立即清掉请求态：operator[] 不会重置旧 status，留下 COMPLETE 会吞掉同连接的下一个请求
                 LOGI << "客户端 " << m_clientFd << " 的请求消息处理成功";
                 return;
-
             }
 
             // POST请求处理（文件上传）
@@ -1019,6 +1041,36 @@ void HandleSend::process()
         resp.status = HANDLE_HEAD;                                                              // 设置响应状态为处理消息头
         resp.curStatusHasSenLen = 0;                                                            // 初始化已发送长度为 0
     };
+    // 方法不允许时的空响应体回包（405 + Allow），必须带 Content-Length: 0 让客户端正常收包结束
+    auto replyMethodNotAllowed = [this](const std::string &allow)
+    {
+        Response &resp = responseStatus[m_clientFd];
+        resp.beforeBodyMsg = getStatusLine("HTTP/1.1", "405", "Method Not Allowed");
+        resp.beforeBodyMsg += "Allow: " + allow + "\r\n";
+        resp.beforeBodyMsg += "Content-Length: 0\r\n";
+        resp.beforeBodyMsg += "Connection: keep-alive\r\n";
+        resp.beforeBodyMsg += "\r\n";
+        resp.beforeBodyMsgLen = resp.beforeBodyMsg.size();
+        resp.bodyType = EMPTY_TYPE;
+        resp.status = HANDLE_HEAD;
+        resp.curStatusHasSenLen = 0;
+        resp.msgBodyLen = 0;
+    };
+    // 带状态码的纯文本回包（401 等接口错误用），Content-Length 与实际消息体一致
+    auto replyTextStatus = [this](int code, const std::string &reason, const std::string &text)
+    {
+        Response &resp = responseStatus[m_clientFd];
+        resp.beforeBodyMsg = getStatusLine("HTTP/1.1", std::to_string(code), reason);
+        resp.msgBody = text;
+        resp.msgBodyLen = text.size();
+        resp.contentType = "text/plain; charset=UTF-8";
+        resp.beforeBodyMsg += getMessHeader(std::to_string(resp.msgBodyLen), resp.contentType);
+        resp.beforeBodyMsg += "\r\n";
+        resp.beforeBodyMsgLen = resp.beforeBodyMsg.size();
+        resp.bodyType = HTML_TYPE;
+        resp.status = HANDLE_HEAD;
+        resp.curStatusHasSenLen = 0;
+    };
 
     // 状态1：初始化响应
     if (responseStatus[m_clientFd].status == HANDLE_INIT)
@@ -1057,7 +1109,7 @@ void HandleSend::process()
             else if (i > 1 && i < (int)responseStatus[m_clientFd].bodyFileName.size() - 1) // 形如 "/x/y" 这类路径，既有操作又有文件名
             {
                 opera = responseStatus[m_clientFd].bodyFileName.substr(1, i - 1); // 去掉开头的斜杠，得到操作名
-                filename = responseStatus[m_clientFd].bodyFileName.substr(i + 1); // 去掉操作名和斜杠，得到文件名
+                filename = urlDecode(responseStatus[m_clientFd].bodyFileName.substr(i + 1), false); // 路径里的中文/空格被浏览器百分号编码，这里解码回真实文件名
             }
             else
             {
@@ -1102,6 +1154,16 @@ void HandleSend::process()
         }
         else if (opera == "download")
         {
+            // 下载接口要求登录：未登录或会话失效统一跳转登录页
+            string dlUser;
+            if (!validateSession(responseStatus[m_clientFd].sessionToken, dlUser))
+            {
+                LOGI << "客户端 " << m_clientFd << " 未登录访问下载，跳转登录页";
+                replyRedirect("/login", "");
+            }
+            else
+            {
+            // 原有处理逻辑
             // 文件下载请求
             // 先校验文件名，防止 ../ 路径穿越读取项目外的任意文件
             responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "200", "OK");
@@ -1141,12 +1203,15 @@ void HandleSend::process()
                 {
                     responseStatus[m_clientFd].beforeBodyMsg = getStatusLine("HTTP/1.1", "416", "Range Not Satisfiable"); // 构建状态行，设置状态码为 416
                     responseStatus[m_clientFd].beforeBodyMsg += "Content-Range: bytes */" + to_string(total) + "\r\n";    // 构建 Content-Range 头部，告知客户端文件的总长度
+                    responseStatus[m_clientFd].beforeBodyMsg += "Content-Length: 0\r\n";
+                    responseStatus[m_clientFd].beforeBodyMsg += "Connection: keep-alive\r\n";
                     responseStatus[m_clientFd].beforeBodyMsg += "Accept-Ranges: bytes\r\n";                               // 构建 Accept-Ranges 头部，告知客户端支持字节范围请求
                     responseStatus[m_clientFd].beforeBodyMsg += "\r\n";                                                   // 添加空行分隔状态行和消息头
                     responseStatus[m_clientFd].beforeBodyMsgLen = responseStatus[m_clientFd].beforeBodyMsg.size();        // 设置状态行和消息头的总长度
                     responseStatus[m_clientFd].bodyType = EMPTY_TYPE;                                                     // 设置消息体类型为空
                     responseStatus[m_clientFd].status = HANDLE_HEAD;                                                      // 设置响应状态为处理消息头
                     responseStatus[m_clientFd].curStatusHasSenLen = 0;                                                    // 设置当前已发送的数据长度为0
+                    responseStatus[m_clientFd].msgBodyLen = 0;
                     close(responseStatus[m_clientFd].fileMsgFd);                                                          // 关闭文件描述符，释放资源
                     responseStatus[m_clientFd].fileMsgFd = -1;                                                            // 重置文件描述符，表示文件已关闭
                     LOGW << "Range 越界，回 416：" << responseStatus[m_clientFd].rangeHeader;                             // 记录警告日志，表示 Range 越界，回 416
@@ -1190,27 +1255,59 @@ void HandleSend::process()
                          << (partial ? " （断点）" : " （整份）"); // 记录日志，表示客户端下载文件的区间和总长度，以及是否是断点续传
                 }
             }
+            }
         }
         // 客户端实际请求的是 /upload/status，按"操作/子路径"解析后 opera="upload"、
         // filename="status"，所以这里要同时认两种写法（/upload_status 是旧写法）
         else if (opera == "upload_status" || (opera == "upload" && filename == "status"))
         {
+            // 断点查询接口要求登录：未登录回 401 纯文本
+            string stUser;
+            if (!validateSession(responseStatus[m_clientFd].sessionToken, stUser))
+            {
+                LOGW << "客户端 " << m_clientFd << " 未登录查询上传进度，已拒绝";
+                replyTextStatus(401, "Unauthorized", "未登录");
+            }
+            else
+            {
+            // 原有处理逻辑
             // GET /upload/status?hash=xxx —— 客户端续传前先问哪些区间已经收到
             string hash = queryValue(responseStatus[m_clientFd].rawQuery, "hash"); // 从查询字符串中获取 hash 参数
             // 返回已收到的区间列表，客户端据此挑空洞继续传（支持乱序与并发）
             string ranges = UploadManager::instance().receivedRanges(hash);    // 获取已收到的区间列表
             replyPlainText(ranges);                                            // 回复纯文本，内容是已收到的区间列表
             LOGI << "查询上传进度 hash=" << hash << " → \"" << ranges << "\""; // 记录日志，表示查询上传进度的 hash 值和返回的区间列表
-        }
-        else if (opera == "upload" && filename == "abort") // GET /upload/abort?hash=xxx —— 网页「取消上传」清掉服务端断点
-        {
-            string hash = queryValue(responseStatus[m_clientFd].rawQuery, "hash"); // 取查询串里的 hash 参数
-            if (!hash.empty())
-            {
-                UploadManager::instance().abort(hash); // 删掉 .part/.meta/.ranges 三件套
             }
-            replyPlainText("OK"); // 回纯文本确认
-            LOGI << "取消上传，清理断点 hash=" << hash;
+        }
+        else if (opera == "upload" && filename == "abort") // POST/DELETE /upload/abort?hash=xxx —— 取消上传清掉服务端断点
+        {
+            if (responseStatus[m_clientFd].requestMethod != "POST" &&
+                responseStatus[m_clientFd].requestMethod != "DELETE")
+            {
+                // GET 是安全方法，不允许改服务端状态：返回 405 并告知可用方法
+                replyMethodNotAllowed("POST, DELETE");
+                LOGE << "客户端 " << m_clientFd << " 用 " << responseStatus[m_clientFd].requestMethod
+                     << " 调用 /upload/abort，已拒绝（需 POST 或 DELETE）";
+            }
+            else
+            {
+                string abUser;
+                if (!validateSession(responseStatus[m_clientFd].sessionToken, abUser))
+                {
+                    replyTextStatus(401, "Unauthorized", "未登录");
+                    LOGW << "客户端 " << m_clientFd << " 未登录调用 /upload/abort，已拒绝";
+                }
+                else
+                {
+                    string hash = queryValue(responseStatus[m_clientFd].rawQuery, "hash"); // 取查询串里的 hash 参数
+                    if (!hash.empty())
+                    {
+                        UploadManager::instance().abort(hash); // 删掉 .part/.meta/.ranges 三件套
+                    }
+                    replyPlainText("OK"); // 回纯文本确认
+                    LOGI << "取消上传，清理断点 hash=" << hash;
+                }
+            }
         }
         else if (opera == "upload_result") // 处理上传结果
         {
@@ -1221,33 +1318,53 @@ void HandleSend::process()
         }
         else if (opera == "delete")
         {
-            // 在本地删除文件
-            // 先校验文件名，防止 ../ 路径穿越删除项目外的任意文件
-            string delPath;
-            int ret = -1;                                       //
-            if (resolveUnderRoot("filedir", filename, delPath)) // 解析文件路径
+            if (responseStatus[m_clientFd].requestMethod != "POST" &&
+                responseStatus[m_clientFd].requestMethod != "DELETE")
             {
-                ret = remove(delPath.c_str()); // 删除文件
+                // 删除属于非安全操作，GET 调用一律拒绝，要求改用 POST 或 DELETE
+                replyMethodNotAllowed("POST, DELETE");
+                LOGE << "客户端 " << m_clientFd << " 用 " << responseStatus[m_clientFd].requestMethod
+                     << " 调用 /delete，已拒绝（需 POST 或 DELETE）";
             }
             else
             {
-                LOGE << "客户端 " << m_clientFd << " 尝试删除越界路径，已拒绝：" << filename;
+                string delUser;
+                if (!validateSession(responseStatus[m_clientFd].sessionToken, delUser))
+                {
+                    LOGW << "客户端 " << m_clientFd << " 未登录尝试删除 " << filename << "，跳转登录页";
+                    replyRedirect("/login", "");
+                }
+                else
+                {
+                    // 在本地删除文件
+                    // 先校验文件名，防止 ../ 路径穿越删除项目外的任意文件
+                    string delPath;
+                    int ret = -1;                                       //
+                    if (resolveUnderRoot("filedir", filename, delPath)) // 解析文件路径
+                    {
+                        ret = remove(delPath.c_str()); // 删除文件
+                    }
+                    else
+                    {
+                        LOGE << "客户端 " << m_clientFd << " 尝试删除越界路径，已拒绝：" << filename;
+                    }
+                    if (ret != 0)
+                    {
+                        LOGE << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 但是文件删除失败";
+                    }
+                    else
+                    {
+                        LOGI << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 且文件删除成功";
+                    }
+                    // 不管文件删除是否成功，都要重定向到文件列表页面
+                    responseStatus[m_clientFd] = Response();               // 重置Response
+                    responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置为重定向报文
+                    LOGI << "客户端 " << m_clientFd << " 的请求消息处理完成，发送重定向报文";
+                    // 重置EPOLLONESHOT，之后直接退出函数，使得可以再次进入函数重新构建文件列表的响应消息
+                    modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置写事件
+                    return;
+                }
             }
-            if (ret != 0)
-            {
-                LOGE << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 但是文件删除失败";
-            }
-            else
-            {
-                LOGI << "客户端 " << m_clientFd << " 的请求消息要删除文件 " << filename << " 且文件删除成功";
-            }
-            // 不管文件删除是否成功，都要重定向到文件列表页面
-            responseStatus[m_clientFd] = Response();               // 重置Response
-            responseStatus[m_clientFd].bodyFileName = "/redirect"; // 设置为重定向报文
-            LOGI << "客户端 " << m_clientFd << " 的请求消息处理完成，发送重定向报文";
-            // 重置EPOLLONESHOT，之后直接退出函数，使得可以再次进入函数重新构建文件列表的响应消息
-            modifyWaitFd(m_epollFd, m_clientFd, true, true, true); // 重置写事件
-            return;
         }
         else if (opera == "login" || opera == "register")
         {
@@ -1636,12 +1753,13 @@ void HandleSend::getFileLIstPage(string &fileListHtml)
             {
                 sizeText = humanSize((long long)st.st_size); // 将文件大小转换为人类可读的格式
             }
-            const string shown = htmlEscape(filename); // 对文件名进行 HTML 转义，防止 XSS 攻击
+            const string shown = htmlEscape(filename); // 显示用：HTML 转义，防止 XSS 攻击
+            const string urlName = htmlEscape(urlEncodePathSegment(filename)); // 链接用：先把中文/空格/#/% 百分号编码，再 HTML 转义
             fileListHtml += "                <tr><td class=\"name\">" + shown +
                             "</td><td class=\"size\">" + sizeText +
-                            "</td><td class=\"ops\"><a href=\"download/" + shown +
-                            "\">下载</a><a class=\"del\" href=\"delete/" + shown +
-                            "\" onclick=\"return confirm('确认删除该文件吗？');\">删除</a></td></tr>\n"; // 生成文件列表的 HTML 行，包含文件名、大小和操作链接
+                            "</td><td class=\"ops\"><a href=\"download/" + urlName +
+                            "\">下载</a><form class=\"del-form\" method=\"post\" action=\"delete/" + urlName +
+                            "\" onsubmit=\"return confirm('确认删除该文件吗？');\"><button type=\"submit\" class=\"del\">删除</button></form></td></tr>\n"; // 删除改为 POST 表单，符合 GET 安全语义
         }
     }
 

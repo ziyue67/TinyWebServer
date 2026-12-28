@@ -46,10 +46,13 @@ public:
 
     // 写入一个分片。start 可以是任意偏移，不要求连续
     //   finished 输出参数：true 表示区间已覆盖完整并已合并进 filedir/
+    //   expectMd5 可选：非空时要求为 32 位十六进制，全部收齐后对合并前文件做全量 MD5 校验，
+    //   不一致则清理三件套并返回失败（调用方需重新上传）
     bool writeChunk(const std::string &hash, const std::string &fileName,
                     long long total, long long start,
                     const char *data, size_t len,
-                    bool &finished, std::string &err);
+                    bool &finished, std::string &err,
+                    const std::string &expectMd5 = "");
     // 放弃某个未完成的上传，删除三件套
     void abort(const string &hash);
     // 清理超过 maxIdleSec 秒没更新的未完成上传，返回清理个数

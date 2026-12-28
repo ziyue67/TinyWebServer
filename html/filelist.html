@@ -142,6 +142,26 @@
             color: #dc2626;
         }
 
+        .ops form.del-form {
+            display: inline;
+            margin: 0;
+        }
+
+        .ops button.del {
+            margin-left: 12px;
+            font-size: 13px;
+            color: #dc2626;
+            background: none;
+            border: none;
+            padding: 0;
+            cursor: pointer;
+            font-family: inherit;
+        }
+
+        .ops button.del:hover {
+            text-decoration: underline;
+        }
+
         .ops a:hover {
             text-decoration: underline;
         }
@@ -290,6 +310,92 @@
     return hex8(st[1]) + hex8(st[0]);
   }
 
+  // ---- 流式 MD5（RFC 1321，按 64 字节块增量计算，用于上传时附带全文件 md5 参数）----
+  var MD5_K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+  ];
+  var MD5_S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+  ];
+  function md5Block(st, p, off) {
+    var M = new Int32Array(16);
+    for (var i = 0; i < 16; i++) {
+      M[i] = p[off + i * 4] | (p[off + i * 4 + 1] << 8) |
+             (p[off + i * 4 + 2] << 16) | (p[off + i * 4 + 3] << 24);
+    }
+    var A = st.a, B = st.b, C = st.c, D = st.d;
+    for (var j = 0; j < 64; j++) {
+      var f, g;
+      if (j < 16) { f = (B & C) | (~B & D); g = j; }
+      else if (j < 32) { f = (D & B) | (~D & C); g = (5 * j + 1) % 16; }
+      else if (j < 48) { f = B ^ C ^ D; g = (3 * j + 5) % 16; }
+      else { f = C ^ (B | ~D); g = (7 * j) % 16; }
+      var tmp = D; D = C; C = B;
+      var x = (A + f + MD5_K[j] + M[g]) | 0;
+      var sh = MD5_S[j];
+      B = (B + ((x << sh) | (x >>> (32 - sh)))) | 0;
+      A = tmp;
+    }
+    st.a = (st.a + A) | 0; st.b = (st.b + B) | 0;
+    st.c = (st.c + C) | 0; st.d = (st.d + D) | 0;
+  }
+  function Md5Ctx() {
+    this.a = 0x67452301; this.b = 0xefcdab89 | 0;
+    this.c = 0x98badcfe | 0; this.d = 0x10325476;
+    this.total = 0; this.used = 0; this.buf = new Uint8Array(64);
+  }
+  Md5Ctx.prototype.update = function (bytes) {
+    var len = bytes.length, off = 0;
+    this.total += len;
+    if (this.used > 0) {
+      var take = Math.min(64 - this.used, len);
+      this.buf.set(bytes.subarray(0, take), this.used);
+      this.used += take; off += take; len -= take;
+      if (this.used === 64) { md5Block(this, this.buf, 0); this.used = 0; }
+    }
+    while (len >= 64) { md5Block(this, bytes, off); off += 64; len -= 64; }
+    if (len > 0) { this.buf.set(bytes.subarray(off, off + len), 0); this.used = len; }
+  };
+  Md5Ctx.prototype.hex = function () {
+    var loBits = (this.total * 8) >>> 0;
+    var hiBits = Math.floor(this.total / 536870912) >>> 0;
+    this.update(new Uint8Array([0x80]));
+    var zero = new Uint8Array(1);
+    while (this.used !== 56) this.update(zero);
+    var lenBuf = new Uint8Array(8);
+    for (var i = 0; i < 4; i++) {
+      lenBuf[i] = (loBits >>> (8 * i)) & 255;
+      lenBuf[4 + i] = (hiBits >>> (8 * i)) & 255;
+    }
+    this.update(lenBuf);
+    var words = [this.a, this.b, this.c, this.d];
+    var out = '';
+    for (var w = 0; w < 4; w++) {
+      var v = words[w] >>> 0;
+      for (var b = 0; b < 4; b++) out += ('0' + ((v >>> (8 * b)) & 255).toString(16)).slice(-2);
+    }
+    return out;
+  };
+  async function makeFileMd5(file) {
+    var ctx = new Md5Ctx();
+    var SLICE = 4 * 1024 * 1024;
+    for (var off = 0; off < file.size; off += SLICE) {
+      var ab = await file.slice(off, Math.min(off + SLICE, file.size)).arrayBuffer();
+      ctx.update(new Uint8Array(ab));
+    }
+    return ctx.hex();
+  }
+
   function parseRanges(text) {
     var out = [];
     (text || '').trim().split(',').forEach(function (part) {
@@ -328,7 +434,8 @@
       state.xhr = xhr;
       var q = '/upload?hash=' + encodeURIComponent(hash) +
               '&name=' + encodeURIComponent(file.name) +
-              '&total=' + file.size + '&start=' + start;
+              '&total=' + file.size + '&start=' + start +
+              '&md5=' + encodeURIComponent(state.md5 || '');
       xhr.open('POST', q, true);
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
       xhr.upload.onprogress = function (e) {
@@ -352,16 +459,18 @@
     pauseBtn.style.display = 'inline-block'; pauseBtn.textContent = '暂停';
     pauseBtn.style.background = '#e5e7eb'; pauseBtn.style.color = '#374151';
     uploadBtn.textContent = '上传中…';
-    showInfo('正在计算文件标识（抽样首/中/尾各 1MB）…');
+    showInfo('正在计算文件标识（抽样首/中/尾各 1MB）与整文件 MD5…');
     setProgress(0, file.size);
     try {
       var hash = await makeHash(file);
       state.hash = hash; // 记住标识，取消上传时要用它调 /upload/abort
-      showInfo('标识 ' + hash + '，正在查询服务端已收进度…');
+      state.md5 = await makeFileMd5(file); // 整文件 MD5，随分片提交给服务端合并前校验
+      showInfo('标识 ' + hash + '，MD5 ' + state.md5 + '，正在查询服务端已收进度…');
       var ranges = parseRanges(await queryStatus(hash));
       var done = bytesOf(ranges);
       state.doneBase = done;
       setProgress(done, file.size);
+      var lastResp = '';
       if (done < file.size) {
         showInfo((done > 0 ? '检测到服务端已有 ' + fmt(done) + '，断点续传中…' : '开始上传…'));
         var gaps = gapsOf(ranges, file.size);
@@ -374,7 +483,7 @@
             var attempt = 0;
             for (;;) {
               try {
-                await postChunk(file, hash, pos, blob);
+                lastResp = await postChunk(file, hash, pos, blob);
                 break;
               } catch (err) {
                 if (err && err.aborted) throw err;
@@ -393,8 +502,9 @@
           }
         }
       }
-      // 收尾：再向服务端确认一次区间是否已覆盖完整
-      var finalDone = bytesOf(parseRanges(await queryStatus(hash)));
+      // 收尾：最后一片返回“上传完成”时服务端已合并 .part 并清理区间，不能再查 status（会得到空串）；
+      // 只在没拿到完成确认时才用进度查询兜底确认
+      var finalDone = (lastResp.indexOf('上传完成') >= 0) ? file.size : bytesOf(parseRanges(await queryStatus(hash)));
       setProgress(finalDone, file.size);
       if (finalDone < file.size) throw new Error('上传未完成，服务端已有 ' + fmt(finalDone) + ' / ' + fmt(file.size));
       if (state.paused) throw abortedErr();
@@ -437,7 +547,7 @@
       var hash = state.hash;
       state.paused = false; state.hash = null; state.doneBase = 0;
       if (hash) {
-        try { await fetch('/upload/abort?hash=' + encodeURIComponent(hash), { cache: 'no-store' }); } catch (e) {}
+        try { await fetch('/upload/abort?hash=' + encodeURIComponent(hash), { method: 'POST', cache: 'no-store' }); } catch (e) {}
       }
       fileInput.value = '';
       uploadBtn.textContent = '上传';

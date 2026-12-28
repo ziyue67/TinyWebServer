@@ -22,6 +22,9 @@ using namespace std;
 // 百分号解码；plusAsSpace 为 true 时把 '+' 还原成空格（表单编码规则）
 string urlDecode(const string &text,bool plusAsSpace =false);
 
+// 路径段百分号编码：把文件名编码成可安全放进 href/action 的形式（保留 RFC 3986 unreserved）
+string urlEncodePathSegment(const string &text);
+
 // 解析 application/x-www-form-urlencoded 的请求体，得到键值对
 unordered_map<string, string> parseFormBody(const string &body);
 

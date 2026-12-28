@@ -21,10 +21,10 @@ WbeFileServer 是一个基于 Linux `epoll` 与 C++ 实现的轻量级 Web 文�
 | --- | --- |
 | 文件列表 | `GET /` 或 `/filelist`：校验会话后读取 `html/filelist.html` 模板，列出 `filedir/` 下文件名、大小与下载 / 删除链接；导航栏显示当前用户与退出，未登录显示登录 / 注册链接 |
 | 用户注册 / 登录 / 注销 | 表单经 `UserAuth`（SQLite）校验；登录成功创建内存会话并下发 `HttpOnly` Cookie `sessionid`；注册成功跳转登录页；`/logout` 销毁会话并清除 Cookie |
-| 网页上传 | 已登录用户 `POST /upload`（`multipart/form-data`）：解析边界、分片头与内容，以“截断后追加”方式边收边写入 `filedir/<文件名>`，完成后 302 回文件列表 |
-| 断点续传上传 | `GET /upload/status?hash=` 查询已收区间；`POST /upload?hash=&name=&total=&start=` 上传原始分片；`GET /upload/abort?hash=` 清理断点；由 `UploadManager` 保障乱序、并发与完整性校验 |
-| 文件下载 | `GET /download/<文件名>`：按扩展名生成 `Content-Type`，支持单区间 `Range` 请求并返回 `206` 与 `Content-Range`，起点越界返回 `416`，普通请求返回 `200`，正文由 `sendfile` 发送 |
-| 文件删除 | `GET /delete/<文件名>`：路径归一后删除 `filedir` 下文件，随后 302 重定向回列表 |
+| 网页上传 | 已登录用户 `POST /upload`（`multipart/form-data`）：解析边界、分片头与内容，以“截断后追加”方式边收边写入 `filedir/<文件名>`，完成后 302 回文件列表；网页端断点续传还会流式计算整文件 MD5 并随分片提交 |
+| 断点续传上传 | 进度查询、分片上传与取消上传均需登录会话；`GET /upload/status?hash=` 查询已收区间；`POST /upload?hash=&name=&total=&start=[&md5=]` 上传原始分片（可选全文件 MD5 校验，网页/Qt/CLI 客户端都会携带）；`POST/DELETE /upload/abort?hash=` 清理断点；由 `UploadManager` 保障乱序、并发与完整性校验 |
+| 文件下载 | `GET /download/<文件名>`（需登录，未登录 302 到 `/login`）：按扩展名生成 `Content-Type`，支持单区间 `Range` 请求并返回 `206` 与 `Content-Range`，起点越界返回 `416`，普通请求返回 `200`，正文由 `sendfile` 发送 |
+| 文件删除 | `POST /delete/<文件名>`（也接受 `DELETE`，需登录）：路径归一后删除 `filedir` 下文件，随后 302 重定向回列表；`GET` 调用返回 `405`，未登录跳转 `/login` |
 | 空闲连接回收 | `SIGALRM` 每秒触发统一事件源，驱动定时器链表关闭超过空闲超时的连接（默认 60 秒，可由 `-i` 调整） |
 | 异步日志 | `Log` 模块支持 DEBUG～FATAL 级别、异步队列落盘、按天 / 按行滚动，并接管 `std::cout` / `std::cerr`，原有控制台输出同步写入 `logs/` |
 | 命令行配置 | `-p` 端口（默认 10086）、`-t` 线程数（默认 4）、`-i` 空闲超时秒数（默认 60）、`-l` 日志级别（`info` / `warn` / `debug`） |
@@ -205,7 +205,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["writeChunk 收到分片<br/>hash / name / total / start / data / len"] --> B{"参数校验：hash、文件名、偏移与长度"}
+    A["writeChunk 收到分片<br/>hash / name / total / start / data / len / md5"] --> B{"参数校验：hash、文件名、偏移、长度与 md5 格式"}
     B -->|"不合法"| X1["返回失败与错误原因"]
     B -->|"合法"| C{"已存在 .meta 且总大小一致？"}
     C -->|"不一致"| X1
@@ -217,16 +217,21 @@ flowchart TD
     G -->|"否"| H["返回成功，finished=false"]
     G -->|"是"| I{"校验 .part 大小等于 total？"}
     I -->|"否"| X2["拒绝合并并返回失败"]
-    I -->|"是"| J["重命名到 filedir/，删除 .meta 与 .ranges"]
+    I -->|"是"| M{"带了 md5 参数？"}
+    M -->|"是"| N{"全文件 MD5 一致？"}
+    N -->|"否"| X3["清理三件套并返回失败"]
+    N -->|"是"| J
+    M -->|"否"| J["重命名到 filedir/，删除 .meta 与 .ranges"]
     J --> K["返回成功，finished=true"]
 ```
 
 1. **查询进度**：`GET /upload/status?hash=xxx` 调用 `receivedRanges(hash)`，以 `text/plain` 返回如 `0-1048575,2097152-3145727` 的区间串，无记录返回空串。
-2. **接收分片**：`POST /upload?hash=&name=&total=&start=`（`Content-Type` 非 `multipart/form-data`，正文为原始字节）。`processResumableUpload` 要求存在 `Content-Length` 且请求体收全后才调用 `UploadManager::writeChunk`，避免把半片数据写入文件。
+2. **接收分片**：`POST /upload?hash=&name=&total=&start=[&md5=]`（`Content-Type` 非 `multipart/form-data`，正文为原始字节）。`processResumableUpload` 要求存在 `Content-Length` 且请求体收全后才调用 `UploadManager::writeChunk`，避免把半片数据写入文件。`md5` 为可选参数，给出时须为 32 位十六进制串，作为全文件摘要用于合并前校验。
 3. **写入与校验**：校验 `hash` 非空且不超过 64 字符、文件名经 `safeBaseName` 只保留最后一段、`total > 0`、`start >= 0`、`len > 0` 且不越界；`.meta` 已存在时总大小必须一致；`pwrite` 写入后 `fsync`，再合并区间并以临时文件 + `rename` 更新 `.ranges`。
-4. **合并与清理**：仅当区间恰好覆盖 `[0, total-1]` 且 `.part` 实际大小等于 `total` 时，把 `.part` 重命名到上一级目录 `filedir/<文件名>` 并删除 `.meta`、`.ranges`；否则保持可续传状态。
+4. **合并与清理**：仅当区间恰好覆盖 `[0, total-1]` 且 `.part` 实际大小等于 `total` 时，先按需校验全文件 MD5（`utils/md5.h` 流式计算 `.part` 摘要；不一致则删除三件套并返回 `ERR 全文件 MD5 校验不一致，已清理服务端分片`），通过后再把 `.part` 重命名到上一级目录 `filedir/<文件名>` 并删除 `.meta`、`.ranges`；否则保持可续传状态。
 5. **响应结果**：结果写入 `/upload_result`，由 `HandleSend` 以 `text/plain` 返回 `OK 分片已接收`、`OK 上传完成` 或 `ERR <原因>`。
-6. **取消与过期清理**：`GET /upload/abort?hash=xxx` 删除该 hash 的三件套并返回 `OK`；服务启动时清理超过 24 小时的未完成上传，运行期间每 60 次心跳（约 1 分钟）清理超过 1 小时未更新的残片。
+6. **取消与过期清理**：`POST /upload/abort?hash=xxx`（或 `DELETE`）删除该 hash 的三件套并返回 `OK`；`GET /upload/abort` 返回 `405` 并附 `Allow: POST, DELETE`。服务启动时清理超过 24 小时的未完成上传，运行期间每 60 次心跳（约 1 分钟）清理超过 1 小时未更新的残片。
+7. **方法语义**：`/delete` 与 `/upload/abort` 会改变服务端状态，只接受 `POST` 或 `DELETE`（无请求体），`GET` 调用返回 `405 Method Not Allowed`；网页列表的删除按钮改为 POST 表单，网页取消上传与 Qt 客户端均以 POST 调用。
 
 ### 5.6 空闲连接回收与定时器流程
 
@@ -245,12 +250,12 @@ flowchart TD
 | `POST /login` | 表单字段 `username`、`password` | 成功 `302` 到 `/` 并 `Set-Cookie: sessionid=...; Path=/; HttpOnly`；失败 `200` 页面显示错误 |
 | `POST /register` | 表单字段 `username`、`password`、`password2` | 成功 `302` 到 `/login`；失败 `200` 页面显示错误 |
 | `GET /logout` | 注销当前会话 | `302` 到 `/login` 并清除 Cookie |
-| `GET /download/<文件名>` | 下载文件，可带 `Range` 头 | `200` 整份；`206` 区间 + `Content-Range`；起点越界 `416` + `Content-Range: bytes */total` |
-| `GET /delete/<文件名>` | 删除 `filedir` 下文件 | `302` 到 `/` |
+| `GET /download/<文件名>`（需登录） | 下载文件，可带 `Range` 头 | `200` 整份；`206` 区间 + `Content-Range`；起点越界 `416` + `Content-Range: bytes */total`；未登录 `302` 到 `/login` |
+| `POST /delete/<文件名>`（或 `DELETE`，需登录） | 删除 `filedir` 下文件；`GET` 返回 `405`；未登录跳登录页 | `302` 到 `/` 或 `/login`；`405` + `Allow: POST, DELETE` |
 | `POST /upload`（`multipart/form-data`） | 网页上传（需登录） | `302` 到 `/` |
-| `GET /upload/status?hash=` | 查询已接收区间 | `200 text/plain`，区间串或空串 |
-| `POST /upload?hash=&name=&total=&start=` | 上传一个分片（正文为原始字节） | `200 text/plain`：`OK 分片已接收` / `OK 上传完成` / `ERR 原因` |
-| `GET /upload/abort?hash=` | 放弃上传并清理断点 | `200 text/plain`：`OK` |
+| `GET /upload/status?hash=`（需登录） | 查询已接收区间 | `200 text/plain`，区间串或空串；未登录 `401` |
+| `POST /upload?hash=&name=&total=&start=[&md5=]`（需登录） | 上传一个分片（正文为原始字节）；`md5` 可选，合并前做全文件校验 | `200 text/plain`：`OK 分片已接收` / `OK 上传完成` / `ERR 原因`（未登录返回 `ERR 未登录，请先登录后再上传`） |
+| `POST /upload/abort?hash=`（或 `DELETE`，需登录） | 放弃上传并清理断点；`GET` 返回 `405`；未登录返回 `401` | `200 text/plain`：`OK`；`405` + `Allow: POST, DELETE`；`401 text/plain`：`未登录` |
 | 其他 | — | `302` 到 `/` |
 
 ## 7. 项目特点
@@ -299,15 +304,16 @@ make clean      # 清理目标文件与可执行文件
 
 - 编辑器：Visual Studio Code（`.vscode` 配置）或 Visual Studio（`.sln` / `.vcxproj` 仅登记部分文件，用于代码阅读）
 - Windows 下开发建议使用 WSL2 或 Remote-SSH，在 Linux 侧编译调试
-- 配套 Qt 客户端 QtWbServerLinet 使用 `/upload/status`、`POST /upload`、`/upload/abort` 协议与本服务端对接
+- 配套 Qt 客户端（HttpDownloadTester / QtWbServerLinet）使用 `/upload/status`、`POST /upload`、`POST /upload/abort` 协议与本服务端对接；服务端要求登录后才能下载/上传，客户端需先 `POST /login` 取得 `sessionid` 并在后续请求携带 `Cookie`
 
 ## 9. 已知边界与后续方向
 
 | 方面 | 当前情况 | 后续方向 |
 | --- | --- | --- |
-| 接口鉴权 | 文件列表与网页 `multipart` 上传会校验会话；`/download`、`/delete` 与分片上传接口尚未校验登录态 | 为下载、删除、分片上传统一增加会话校验，并按用户隔离目录 |
+| 接口鉴权 | 文件列表、下载、删除、网页上传、进度查询、分片上传、取消上传均校验 `sessionid` 会话；未登录下载/删除跳转 `/login`，API 返回 `401` 或 `ERR` | 目录与文件尚未按用户隔离，后续可在会话中加入用户维度并限制删除权限 |
 | 会话管理 | 会话保存在进程内存的 `unordered_map` 中，无有效期与定期清理，服务重启即失效 | 增加会话过期时间与后台清理，必要时持久化到 SQLite |
 | 口令安全 | 口令以随机盐 + FNV-1a 64 散列存储，仅满足“不存明文”，不具备密码学强度 | 替换为 SHA-256、bcrypt、Argon2 等方案 |
 | 传输安全 | 仅支持明文 HTTP；`utils/io.h` 保留了读写与发送封装，便于替换 | 接入 TLS，实现 HTTPS |
 | 数据库脚本 | 运行时使用 SQLite 自动建表；`db/schema.sql` 仍是早期 MySQL 表结构参考脚本 | 清理或替换为 SQLite 建表脚本 |
 | 功能范围 | 仅支持单区间 `Range`，多区间按整份处理；无目录、重命名、在线预览等功能 | 按需扩展多区间、目录管理与前端能力 |
+| 完整性校验 | 文件标识仍为 FNV-1a 首/中/尾抽样（断点会话键）；网页端、Qt 客户端与 CLI 都流式计算整文件 MD5 并随分片提交，服务端在合并 `.part` 前用 `utils/md5.h` 做全量校验，不一致时清理分片并拒绝落盘 | 可把 `md5` 设为协议必填项，或把文件标识升级为全文件摘要 |

@@ -46,3 +46,8 @@ db/users.db-wal
 dl_client
 ul_client
 ck.txt
+
+# ---- 测试脚本产物 ----
+tests/ai_test_*.bin
+tests/real_test_results.json
+tests/__pycache__/
